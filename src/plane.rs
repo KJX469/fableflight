@@ -1752,9 +1752,11 @@ impl Plane {
         }
         // The auto-trim assist: while the pilot flies the stick it winds the
         // trim to where the aircraft holds 1 g at this speed hands off, as the
-        // other aircraft's auto-trim does.
+        // other aircraft's auto-trim does. (Any stick held past a fiftieth of
+        // its travel: a wider dead band leaves the pilot holding that much
+        // off trim, which at Mach 2 is 45 kt of speed.)
         let el = (dm.elevator[0] * dm.stab[0] + dm.elevator[1] * dm.stab[1]) as f64 * 0.5;
-        if self.auto_trim && !af.rig.fcs.g_law && el > 0.05 && self.stick.x.abs() > 0.06 && v > 15.0 {
+        if self.auto_trim && !af.rig.fcs.g_law && el > 0.05 && self.stick.x.abs() > 0.02 && v > 15.0 {
             let level = self.up().dot(self.pos.normalize()).max(0.0);
             let (want, _) = self.trim_for(&af, v, (rho, sound_speed(h)), level);
             self.pitch_trim += (want - self.pitch_trim) * (dt * 0.5).min(1.0);
@@ -1785,7 +1787,13 @@ impl Plane {
         if f.gear_q > 0.0 && q > f.gear_q {
             let k = f.gear_q / q;
             (want.y, want.z) = (want.y * k, want.z * k);
-            want.x *= 1.0 - f.gear_pitch * (1.0 - k);
+            want.x *= (1.0 - f.gear_pitch * (1.0 - k)).max(0.2);
+        }
+        if f.pusher > 0.0 {
+            // (A quarter of a second's lead on the pitch rate, so that it
+            // catches a quick pull before the angle has overshot.)
+            let over = self.alpha + 0.25 * om.x - f.pusher;
+            want.x -= (over * 8.0).clamp(0.0, 2.0);
         }
         want.x += (-f.damp[0] * d_om.x).clamp(-lim, lim);
         let beta = if v > 1.0 { (inp.vb.x / v).clamp(-1.0, 1.0).asin() } else { 0.0 };
@@ -3203,10 +3211,13 @@ impl Plane {
                 self.dmg.fatigue = -1.5;
             }
         }
-        let _ = eas_k;
         let vc = cas_from(v, h);
         let excess = self.excess(vc, mach);
-        let over = (excess - (spec.flutter_v - spec.vne)).max(0.0) as f32;
+        // (Flutter goes with the dynamic pressure, the equivalent airspeed:
+        // indicated reads high of that fast and high up, by a sixth at Mach
+        // 2 and 45,000 ft, and a limit set in indicated would tear a
+        // Blackbird's surfaces off on its own climb schedule.)
+        let over = (self.excess(v * eas_k, mach) - (spec.flutter_v - spec.vne)).max(0.0) as f32;
         self.dmg.flutter = (self.dmg.flutter + (over * 0.035 - 0.25) * dt as f32).max(0.0);
         self.dmg.vibe += smooth(5.0, 30.0, excess) as f32 * 0.6;
         if self.dmg.flutter > 1.0 {

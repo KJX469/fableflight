@@ -199,7 +199,9 @@ pub struct Fcs {
     /// the stick's roll and the pedals' authority geared down in proportion
     /// above this dynamic pressure (Pa; 0: never), as a ratio changer does
     pub gear_q: f64,
-    /// how much of that gearing the stick's pitch gets too (0 none, 1 all)
+    /// how much of that gearing the stick's pitch gets too (0 none, 1 all,
+    /// more for a stick geared harder in pitch than in roll; never below a
+    /// fifth of its authority, where a ratio changer's range ends)
     pub gear_pitch: f64,
     /// sideslip fed to the rudder (fraction of its travel per rad: a lateral
     /// accelerometer's signal), stiffening a weak fin
@@ -215,10 +217,14 @@ pub struct Fcs {
     /// stick), as a conventional aircraft's elevator does, so a steady pull
     /// flares it rather than climbing it away (0: none)
     pub flare_alpha: f64,
+    /// a stick pusher on a conventional system: past this angle of attack
+    /// (rad; less the pitch rate's lead) it pushes the stick forward,
+    /// harder the further past it is, whatever the pilot holds (0: none)
+    pub pusher: f64,
 }
 
 impl Fcs {
-    pub const NONE: Fcs = Fcs { g_law: false, alpha_max: 0.0, roll_rate: 0.0, beta_cmd: 0.0, damp: [0.0; 3], damp_auth: 0.0, damp_q: 0.0, gear_q: 0.0, gear_pitch: 0.0, yaw_beta: 0.0, speed_hold: 0.0, flare_alpha: 0.0 };
+    pub const NONE: Fcs = Fcs { g_law: false, alpha_max: 0.0, roll_rate: 0.0, beta_cmd: 0.0, damp: [0.0; 3], damp_auth: 0.0, damp_q: 0.0, gear_q: 0.0, gear_pitch: 0.0, yaw_beta: 0.0, speed_hold: 0.0, flare_alpha: 0.0, pusher: 0.0 };
 }
 
 impl Rig {
