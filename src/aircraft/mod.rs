@@ -12,6 +12,7 @@
 #![allow(clippy::approx_constant)]
 pub mod b747;
 pub mod bonanza;
+pub mod c130;
 pub mod c172;
 pub mod concorde;
 pub mod dr400;
@@ -86,7 +87,8 @@ pub fn cockpit_controls(spec: &Spec, pieces: &[crate::airframe::Piece]) -> Vec<(
             }));
         (*h, index)
     }).collect();
-    if BUILTIN.iter().any(|s| std::ptr::eq(*s, spec)) {
+    // (any model built from our own pieces: a downloaded model has none with a hotspot)
+    {
         controls.extend(pieces.iter().enumerate().filter_map(|(i, p)| {
             let mut h = p.hotspot?;
             h.at = (p.pivot + Vec3::from(h.at)).to_array();
@@ -106,7 +108,7 @@ pub fn animated_hotspots(controls: &[(Hotspot, Option<usize>)], pose: &[glam::Ma
 }
 
 /// The types built into the game, in the order the menu lists them.
-pub static BUILTIN: [&Spec; 11] = [&c172::SPEC, &dr400::SPEC, &bonanza::SPEC, &b747::SPEC, &fa18::SPEC, &f4::SPEC, &f22::SPEC, &starship::SPEC, &concorde::SPEC, &sr71::SPEC, &g650::SPEC];
+pub static BUILTIN: [&Spec; 12] = [&c172::SPEC, &dr400::SPEC, &bonanza::SPEC, &b747::SPEC, &c130::SPEC, &fa18::SPEC, &f4::SPEC, &f22::SPEC, &starship::SPEC, &concorde::SPEC, &sr71::SPEC, &g650::SPEC];
 
 /// Types added while the game runs: JSBSim aircraft the player downloaded
 /// (see hangar.rs), each flying with a stand-in from `BUILTIN` as its body.
@@ -326,8 +328,39 @@ pub struct Fan {
     pub tsfc: [f64; 2],
     /// station of the nozzle exits (body z), where the afterburners' light comes from
     pub nozzle_z: f64,
-    /// each engine's nozzle exit and thrust line
+    /// each engine's nozzle exit and thrust line (a turboprop's: its propeller hub)
     pub mounts: &'static [crate::propulsion::Mount],
+    /// a turboprop: the gas turbine turns this propeller (None: a fan or a
+    /// turbojet). Its `thrust` is then only the static figure the hangar
+    /// quotes, `n1_rpm` the propeller's governed revs, `spool` the time the
+    /// power takes to come up and down, `reverse` the reverse thrust as a
+    /// fraction of the static forward thrust; `bpr`, `theta_break`,
+    /// `p_max`, `ab_theta` and `tsfc` are not used.
+    pub prop: Option<Turboprop>,
+}
+
+/// A turboprop's turbine and propeller (propulsion/turboprop.rs).
+#[derive(Clone)]
+pub struct Turboprop {
+    /// shaft power of each (hp): its thermodynamic rating (sea level, static,
+    /// standard day), and what the gearbox's torque limit allows at the
+    /// governed revs (it holds that power until the air thins below it)
+    pub shp: f64,
+    pub shp_limit: f64,
+    /// shaft power at flight idle, the levers closed (fraction of the most available)
+    pub idle_power: f64,
+    /// specific fuel consumption at rated power (lb/shp/h)
+    pub psfc: f64,
+    /// the exhaust's own thrust at rated power, static (N)
+    pub jet: f64,
+    /// propeller: diameter (m), blades, chord at 75% radius over the
+    /// diameter, pitch (its governor holds `rpm[1]`), and the inertia of it,
+    /// the gearbox and the turbine together, at the propeller (kg m²)
+    pub prop_d: f64,
+    pub blades: u32,
+    pub chord: f64,
+    pub pitch: crate::propulsion::prop::Pitch,
+    pub prop_i: f64,
 }
 
 /// One stage of a rocket. Stations are body z (the nose is at -z).
@@ -471,6 +504,9 @@ pub enum Sound {
     Turbojet,
     /// a cluster of rocket engines (audio.rs `Rocket`)
     Rocket,
+    /// four turboprops: the propellers' drone at their blade-passing
+    /// frequency and the turbines' whine (audio.rs `Turboprop`)
+    Turboprop,
 }
 
 /// A heat-seeking missile on a hardpoint: the model piece that is the loaded
@@ -512,6 +548,7 @@ pub fn liveries(spec: &Spec) -> &'static [Livery] {
     else if std::ptr::eq(spec, &bonanza::SPEC) { bonanza::LIVERIES }
     else if std::ptr::eq(spec, &b747::SPEC) { b747::LIVERIES }
     else if std::ptr::eq(spec, &g650::SPEC) { g650::LIVERIES }
+    else if std::ptr::eq(spec, &c130::SPEC) { c130::paint::LIVERIES }
     else { &[] }
 }
 
@@ -716,7 +753,30 @@ pub struct Spec {
     /// chase camera distance and the size of its own fine shadow map (m)
     pub cam_dist: f64,
     pub shadow_r: f32,
+    /// a helicopter's rotors (plane/heli.rs flies it instead of the wing)
+    pub rotor: Option<Rotor>,
+    /// floats instead of wheels: its legs are pontoons that ride on water and slide on land
+    pub floats: bool,
     pub sound: Sound,
+}
+
+/// A helicopter's rotors (plane/heli.rs).
+#[derive(Clone, Debug)]
+pub struct Rotor {
+    /// main rotor radius (m) and its governed speed (rpm)
+    pub radius: f64,
+    pub rpm: f64,
+    /// the most thrust it gives at sea level, full collective, governed speed (N)
+    pub thrust: f64,
+    /// the main rotor's hub and the tail rotor's, body frame
+    pub hub: DVec3,
+    pub tail: DVec3,
+    /// the fuselage's drag area (m²), the cyclic's authority (rad/s² at full stick), the pedals' torque (N m)
+    pub drag_area: f64,
+    pub cyclic: f64,
+    pub pedal: f64,
+    /// never exceed, true airspeed (m/s)
+    pub vne: f64,
 }
 
 /// A downloaded JSBSim aircraft behind a `Spec`.
@@ -739,6 +799,16 @@ impl Spec {
     /// them modelled; other types get an empty list.)
     pub fn missiles(&self) -> &'static [MissileStation] {
         if self.keys.contains(&"fa18") { &fa18::MISSILES } else { &[] }
+    }
+
+    /// A turboprop (an `Engine::Fan` turning a propeller): each engine's
+    /// rated shaft power (hp), for what the hangar and the panels say about
+    /// it; None for every other type.
+    pub fn turboprop_shp(&self) -> Option<f64> {
+        match &self.engine {
+            Engine::Fan(f) => f.prop.as_ref().map(|t| t.shp),
+            _ => None,
+        }
     }
 
     /// Gear that never retracts (no fold rate): always down, the gear key does nothing.

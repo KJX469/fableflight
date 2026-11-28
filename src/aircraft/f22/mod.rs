@@ -443,7 +443,7 @@ pub static SPEC: Spec = Spec {
     // pressure limit (δ0 1.4) keeps it near its Mach 1.2 limit down low; and
     // its afterburners, good for 0.15 past the core's limit, take it on to
     // its Mach 2.25 there, not far past it.
-    engine: Engine::Fan(Fan { n: 2, thrust: 115_700.0, idle: 0.62, idle_n2: 0.7, idle_thrust: 0.05, n1_rpm: 10_000.0, spool: [3.5, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.346, bpr: 0.3, theta_break: 1.15, p_max: 1.4, ab_theta: 0.15, tsfc: [0.79, 1.87], nozzle_z: 7.3, mounts: &MOUNTS }),
+    engine: Engine::Fan(Fan { n: 2, thrust: 115_700.0, idle: 0.62, idle_n2: 0.7, idle_thrust: 0.05, n1_rpm: 10_000.0, spool: [3.5, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.346, bpr: 0.3, theta_break: 1.15, p_max: 1.4, ab_theta: 0.15, tsfc: [0.79, 1.87], nozzle_z: 7.3, mounts: &MOUNTS, prop: None }),
     // Estimates: the Hornet's, with more authority about every axis and a gentler stall.
     handling: Handling {
         q_ref: 8_000.0,
@@ -474,6 +474,8 @@ pub static SPEC: Spec = Spec {
     approach: (75.0, 2),
     cam_dist: 29.0,
     shadow_r: 12.5,
+    rotor: None,
+    floats: false,
     sound: Sound::Fighter,
 };
 

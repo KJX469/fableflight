@@ -2,7 +2,7 @@
 //!
 //! Each engine is simulated on its own: a piston engine breathing through
 //! its throttle (piston.rs) turning a propeller (prop.rs), or a gas turbine
-//! (jet.rs). An aircraft is only data: what its engines are, where they are
+//! (jet.rs), or a turbine turning a constant-speed propeller (turboprop.rs). An aircraft is only data: what its engines are, where they are
 //! mounted and which way they turn. The models here know nothing of any one
 //! type; they take the air around them and the pilot's levers and give back
 //! a force, a moment about the engine's own axis and what the gauges read.
@@ -13,6 +13,7 @@
 pub mod jet;
 pub mod piston;
 pub mod prop;
+pub mod turboprop;
 pub mod unit;
 
 use glam::DVec3;
@@ -103,6 +104,39 @@ pub fn units(spec: &crate::aircraft::Spec) -> Vec<unit::Unit> {
             let prop = prop::Prop::new(prop::PropData { d: pe.prop_d, blades: pe.blades, chord: pe.chord, pitch: pe.pitch, inertia: pe.prop_i, gear: 1.0 });
             let mounts: &[Mount] = if pe.mounts.is_empty() { &[Mount::ahead(0.0, 0.0, -2.0, 1.0)] } else { pe.mounts };
             mounts.iter().map(|m| Unit::new(*m, Kind::Piston { eng: eng.clone(), prop: prop.clone() })).collect()
+        }
+        Engine::Fan(fe) if fe.prop.is_some() => {
+            let tp = fe.prop.as_ref().unwrap();
+            const HP: f64 = 745.7;
+            let w_rated = fe.n1_rpm * std::f64::consts::TAU / 60.0;
+            let eng = turboprop::Turbine::new(turboprop::TurbineData {
+                power: tp.shp * HP,
+                limit: tp.shp_limit * HP,
+                idle: tp.idle_power,
+                spool_up: fe.spool[0],
+                spool_down: fe.spool[1],
+                psfc: tp.psfc * 0.45359 / (HP * 3600.0),
+                jet: tp.jet,
+                w_rated,
+            });
+            let prop = prop::Prop::new(prop::PropData { d: tp.prop_d, blades: tp.blades, chord: tp.chord, pitch: tp.pitch, inertia: tp.prop_i, gear: 1.0 });
+            let kind = unit::Kind::Turboprop { eng, prop, reverse: fe.reverse, t_static: 0.0 };
+            // The static thrust at full power on a standard day, which the
+            // reverse thrust is reckoned from.
+            let mut probe = Unit::new(Mount::ahead(0.0, 0.0, 0.0, 1.0), kind.clone());
+            let lv = unit::Levers { throttle: 1.0, prop: 1.0, ignition: true, fuel: true, ..Default::default() };
+            let fl = unit::Flight { p: P0, t: T0, vb: glam::DVec3::ZERO, omega: glam::DVec3::ZERO };
+            let t0 = probe.settle(&lv, &fl);
+            let kind = match kind {
+                unit::Kind::Turboprop { eng, prop, reverse, .. } => unit::Kind::Turboprop { eng, prop, reverse, t_static: t0 },
+                k => k,
+            };
+            (0..fe.n)
+                .map(|i| {
+                    let m = fe.mounts.get(i).copied().unwrap_or(Mount::ahead(0.0, 0.0, -2.0, 1.0));
+                    Unit::new(m, kind.clone())
+                })
+                .collect()
         }
         Engine::Fan(fe) => {
             let jet = jet::Jet::new(jet::JetData {

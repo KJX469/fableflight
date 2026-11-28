@@ -3,6 +3,7 @@
 use super::jet::{Jet, JetIn};
 use super::piston::{Piston, PistonIn, PHI_BEST};
 use super::prop::Prop;
+use super::turboprop::{Turbine, TurbineIn};
 use super::{Ambient, Mount};
 use glam::DVec3;
 
@@ -11,6 +12,10 @@ pub enum Kind {
     /// a piston engine turning a propeller
     Piston { eng: Piston, prop: Prop },
     Jet(Jet),
+    /// a gas turbine turning a constant-speed propeller; in reverse the
+    /// blades give `reverse` times the static forward thrust `t_static` (N)
+    /// at the power the lever sets
+    Turboprop { eng: Turbine, prop: Prop, reverse: f64, t_static: f64 },
 }
 
 /// What the cockpit gives every engine (each may have its own lever, see `Unit::lever`).
@@ -22,6 +27,8 @@ pub struct Levers {
     pub prop: f64,
     /// the afterburner, and the reversers' position (0..1)
     pub burner: bool,
+    /// how far into the afterburner range the lever is (0 min reheat .. 1 max)
+    pub stage: f64,
     pub reverser: f64,
     /// magnetos on (piston) or fuel control at RUN (jet), fuel reaching the engines
     pub ignition: bool,
@@ -101,13 +108,14 @@ impl Unit {
         match &self.kind {
             Kind::Piston { prop, .. } => prop.w,
             Kind::Jet(j) => j.n1 * j.data.n1_rpm * std::f64::consts::TAU / 60.0,
+            Kind::Turboprop { prop, .. } => prop.w,
         }
     }
     /// Spin angular momentum (body frame, kg m²/s): the propeller's (a jet's
     /// spools are small beside an airframe's and are left out).
     pub fn spin(&self) -> DVec3 {
         match &self.kind {
-            Kind::Piston { prop, .. } => self.mount.axis * (self.mount.spin * prop.data.inertia * prop.w),
+            Kind::Piston { prop, .. } | Kind::Turboprop { prop, .. } => self.mount.axis * (self.mount.spin * prop.data.inertia * prop.w),
             Kind::Jet(_) => DVec3::ZERO,
         }
     }
@@ -172,6 +180,7 @@ impl Unit {
                 let inp = JetIn {
                     throttle,
                     burner: lv.burner,
+                    stage: lv.stage,
                     amb,
                     fuel: lv.ignition && lv.fuel && !self.cut,
                     starter: lv.starter,
@@ -181,6 +190,34 @@ impl Unit {
                 let o = j.step(&inp, dt);
                 let force = self.mount.axis * o.thrust;
                 UnitOut { force, moment: self.mount.at.cross(force), thrust: o.thrust, fuel_flow: o.fuel_flow, power: o.power, running: j.running }
+            }
+            Kind::Turboprop { eng, prop, reverse, t_static } => {
+                let w_r = eng.data.w_rated;
+                let inp = TurbineIn { throttle, amb, w: prop.w, fuel: lv.ignition && lv.fuel && !self.cut, starter: lv.starter, health };
+                let o = eng.step(&inp, dt);
+                // The governor holds the revs once there is oil pressure; shut
+                // down, the blades feather.
+                prop.govern(1.0, eng.running && prop.w > 0.5 * w_r, dt);
+                let po = prop.loads(&self.mount, fl.vb + fl.omega.cross(self.mount.at), &amb, blades);
+                let drive = o.torque - po.torque;
+                if blades <= 0.0 {
+                    prop.w += (0.0 - prop.w) * (dt * 2.0).min(1.0);
+                } else {
+                    prop.w = (prop.w + drive / prop.data.inertia * dt).max(0.0);
+                }
+                // In the beta range behind the reversing detent the blades go
+                // flat and then negative: their thrust turns round.
+                let r = lv.reverser.clamp(0.0, 1.0);
+                let rev = -*reverse * *t_static * (eng.power / eng.data.limit) * r;
+                let force = po.force * (1.0 - r) + self.mount.axis * (rev + o.jet);
+                UnitOut {
+                    force,
+                    moment: self.mount.at.cross(force) + po.moment,
+                    thrust: po.thrust * (1.0 - r) + rev + o.jet,
+                    fuel_flow: o.fuel_flow,
+                    power: eng.power / eng.data.limit,
+                    running: eng.running,
+                }
             }
         };
         self.out = out;
@@ -248,13 +285,50 @@ impl Unit {
                 j.settle(throttle);
                 // With the burner asked for (and the lever up), fully lit.
                 j.burner = if lv.burner && j.data.wet > 0.0 && throttle > 0.95 { 1.0 } else { 0.0 };
-                let inp = JetIn { throttle, burner: false, amb, fuel: true, starter: false, reverser: 0.0, health: 1.0 };
+                let inp = JetIn { throttle, burner: false, stage: 1.0, amb, fuel: true, starter: false, reverser: 0.0, health: 1.0 };
                 // Hold the spools while the temperatures and the lit burner settle.
                 let (n1, n2) = (j.n1, j.n2);
                 let o = j.step(&inp, 0.0);
                 (j.n1, j.n2) = (n1, n2);
                 let force = self.mount.axis * o.thrust;
                 self.out = UnitOut { force, moment: self.mount.at.cross(force), thrust: o.thrust, fuel_flow: o.fuel_flow, power: o.power, running: true };
+            }
+            Kind::Turboprop { eng, prop, .. } => {
+                eng.settle(throttle);
+                let vb = fl.vb + fl.omega.cross(self.mount.at);
+                let w_r = eng.data.w_rated;
+                let inp = |w: f64| TurbineIn { throttle, amb, w, fuel: true, starter: false, health: 1.0 };
+                // Turbine torque less what the blades take, at speed `w` and blade angle `beta`.
+                let excess = |eng: &mut Turbine, prop: &mut Prop, w: f64, beta: f64| {
+                    (prop.w, prop.beta) = (w, beta);
+                    eng.clone().step(&inp(w), 0.0).torque - prop.loads(&self.mount, vb, &amb, 1.0).torque
+                };
+                let target = prop.governed(1.0).unwrap_or(w_r);
+                if let super::prop::Pitch::Constant { fine, coarse, .. } = prop.data.pitch {
+                    let (fine, coarse) = (fine.to_radians(), coarse.to_radians());
+                    if excess(eng, prop, target, fine) <= 0.0 {
+                        // Under-speed on the fine stop: the revs it can turn there.
+                        let (mut lo, mut hi) = (0.3 * w_r, target);
+                        for _ in 0..40 {
+                            let w = 0.5 * (lo + hi);
+                            if excess(eng, prop, w, fine) > 0.0 { lo = w } else { hi = w }
+                        }
+                        (prop.w, prop.beta) = (0.5 * (lo + hi), fine);
+                    } else {
+                        let (mut lo, mut hi) = (fine, coarse);
+                        for _ in 0..40 {
+                            let b = 0.5 * (lo + hi);
+                            if excess(eng, prop, target, b) > 0.0 { lo = b } else { hi = b }
+                        }
+                        (prop.w, prop.beta) = (target, 0.5 * (lo + hi));
+                    }
+                } else {
+                    prop.w = target;
+                }
+                let o = eng.step(&inp(prop.w), 0.0);
+                let po = prop.loads(&self.mount, vb, &amb, 1.0);
+                let force = po.force + self.mount.axis * o.jet;
+                self.out = UnitOut { force, moment: self.mount.at.cross(force) + po.moment, thrust: po.thrust + o.jet, fuel_flow: o.fuel_flow, power: eng.power / eng.data.limit, running: true };
             }
         }
         self.out.thrust
@@ -270,6 +344,10 @@ impl Unit {
             Kind::Jet(j) => {
                 (j.n1, j.n2, j.running, j.burner, j.egt) = (0.0, 0.0, false, 0.0, t);
             }
+            Kind::Turboprop { eng, prop, .. } => {
+                prop.w = 0.0;
+                (eng.running, eng.power, eng.demand) = (false, 0.0, 0.0);
+            }
         }
         self.out = UnitOut::default();
     }
@@ -279,6 +357,10 @@ impl Unit {
         match &mut self.kind {
             Kind::Piston { prop, .. } => prop.w = 65.0,
             Kind::Jet(j) => j.settle(0.0),
+            Kind::Turboprop { eng, prop, .. } => {
+                eng.settle(0.0);
+                prop.w = 0.72 * eng.data.w_rated;
+            }
         }
     }
 

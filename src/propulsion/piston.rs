@@ -92,6 +92,7 @@ pub struct PistonData {
 
 impl PistonData {
     /// A normally aspirated engine of `power` W at `rpm` from `litres` of cylinders.
+    #[cfg_attr(not(test), allow(dead_code))] // (used by the tests)
     pub fn new(power: f64, rpm: f64, litres: f64) -> PistonData {
         PistonData {
             power,
@@ -146,6 +147,7 @@ pub struct PistonOut {
     pub map: f64,
     pub fuel_flow: f64,
     /// equivalence ratio of what it is burning
+    #[cfg_attr(not(test), allow(dead_code))] // (used by the tests)
     pub phi: f64,
     /// it is firing, and how roughly (0 smooth .. 1 about to quit)
     pub firing: bool,
@@ -217,6 +219,7 @@ impl Piston {
     }
 
     /// Indicated efficiency worked out from the rating (0.3 to 0.38 for a real engine).
+    #[cfg_attr(not(test), allow(dead_code))] // (used by the tests)
     pub fn efficiency(&self) -> f64 {
         self.eta
     }

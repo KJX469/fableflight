@@ -500,7 +500,7 @@ pub static SPEC: Spec = Spec {
     // in afterburner is set so that the cruise at Mach 3.2 burns about 1.9
     // lb/lbf/h, the J58's usual figure: as a turbo-ramjet it does better there
     // than a plain turbojet's rise with Mach would have it.
-    engine: Engine::Fan(Fan { n: 2, thrust: 80_070.0, idle: 0.65, idle_n2: 0.65, idle_thrust: 0.05, n1_rpm: 7_400.0, spool: [4.0, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.4167, bpr: 0.0, theta_break: 2.3, p_max: 1.15, ab_theta: 0.0, tsfc: [0.9, 1.5], nozzle_z: 12.4 - CG, mounts: &MOUNTS }),
+    engine: Engine::Fan(Fan { n: 2, thrust: 80_070.0, idle: 0.65, idle_n2: 0.65, idle_thrust: 0.05, n1_rpm: 7_400.0, spool: [4.0, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.4167, bpr: 0.0, theta_break: 2.3, p_max: 1.15, ab_theta: 0.0, tsfc: [0.9, 1.5], nozzle_z: 12.4 - CG, mounts: &MOUNTS, prop: None }),
     // Estimates: a big, heavy delta flown through stability augmentation,
     // slow to answer in pitch and roll, with little stick to pull g with.
     handling: Handling {
@@ -535,6 +535,8 @@ pub static SPEC: Spec = Spec {
     approach: (90.0, 0),
     cam_dist: 46.0,
     shadow_r: 19.0,
+    rotor: None,
+    floats: false,
     sound: Sound::Turbojet,
 };
 

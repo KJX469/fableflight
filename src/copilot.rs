@@ -462,9 +462,6 @@ impl Game {
                 "wind_at_aircraft_from_deg": num(wind_from_deg(p.wind, p.pos)),
                 "wind_at_aircraft_kt": num(wind_at_aircraft),
                 "qnh_hpa": num(self.wx.qnh),
-                "isa_deviation_c": num(p.atmos.isa_dev),
-                "outside_air_temp_c": num(p.atmos.at(geo::pos_to_lla(p.pos).2).0 - 273.15),
-                "density_altitude_ft": num(p.atmos.density_altitude(geo::pos_to_lla(p.pos).2) * 3.28084),
                 "visibility_km": num(self.wx.visibility_km()),
                 "cloud_cover": num(self.wx.clouds as f64),
                 "cloud_base_ft": num(self.wx.cloud_base as f64 * 3.28084),
@@ -955,6 +952,7 @@ impl Game {
             let m = match m {
                 "hdg" => Lat::Hdg,
                 "nav" => Lat::Nav,
+                "gps" => Lat::Gps,
                 "apr" => Lat::Apr,
                 "roll" => Lat::Roll,
                 _ => return Err(format!("unknown lateral mode {m:?}")),
@@ -979,6 +977,9 @@ impl Game {
         }
         if matches!(self.ap.lat, Lat::Nav | Lat::Apr) && self.radios.nav.is_none() {
             notes.push("NAV1 is not tuned: the mode stays armed, flying the heading bug (set_radios)");
+        }
+        if self.ap.lat == Lat::Gps && self.plan.done() {
+            notes.push("no flight plan to follow: GPS stays armed, flying the heading bug");
         }
         Ok(json!({ "ok": true, "notes": notes, "autopilot": self.autopilot_state() }))
     }

@@ -334,6 +334,7 @@ impl Prop {
 }
 
 /// Efficiency η = J Ct / Cp at advance ratio `j` and blade angle `beta`.
+#[cfg_attr(not(test), allow(dead_code))] // (used by the tests)
 pub fn efficiency(t: &Tables, beta: f64, j: f64) -> f64 {
     let (ct, cp) = t.at(beta, j);
     if cp > 1e-6 { j * ct / cp } else { 0.0 }
@@ -341,6 +342,7 @@ pub fn efficiency(t: &Tables, beta: f64, j: f64) -> f64 {
 
 /// A fixed-pitch propeller's static revs, against a constant engine power (W):
 /// for checking a pitch against a type's quoted static rpm.
+#[cfg_attr(not(test), allow(dead_code))] // (used by the tests)
 pub fn static_rpm(p: &PropData, power: f64, rho: f64) -> f64 {
     let t = p.tables();
     let beta = match p.pitch {

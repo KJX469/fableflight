@@ -89,7 +89,7 @@ fn truth(p: &Plane) -> Truth {
     // The engine gauges read the first engine (piston types have one): the
     // manifold pressure it draws, and its exhaust, head and oil temperatures
     // (propulsion/piston.rs; they warm and cool at their own rates there).
-    let amb = 29.92 * p.atmos.pressure_ratio(h);
+    let amb = 29.92 * crate::plane::pressure_ratio(h);
     let fahr = |k: f64| (k - 273.15) * 1.8 + 32.0;
     let piston = p.engines.first().and_then(|u| match &u.kind {
         crate::propulsion::unit::Kind::Piston { eng: e, .. } => Some(e),
@@ -113,7 +113,8 @@ fn truth(p: &Plane) -> Truth {
     let thick = 1.0 + 0.25 * (1.0 - smooth(60.0, 180.0, oil_t));
     Truth {
         ias_kt: p.ias() * 1.94384,
-        alt_ft: h * 3.28084,
+        // the altimeter on the qnh: pressure altitude, so it reads high on a cold day.
+        alt_ft: crate::plane::indicated_alt(h, crate::plane::air_now().0 / 100.0) * 3.28084,
         vs_fpm: p.vel.dot(u) * 196.85,
         hdg: f.dot(e).atan2(f.dot(n)).to_degrees().rem_euclid(360.0),
         rpm,
@@ -198,7 +199,7 @@ impl Gauges {
         } else {
             self.static_hold = None;
         }
-        if p.sys.fail.pitot {
+        if p.sys.fail.pitot || p.ice.pitot_blocked() {
             let (a0, h0) = *self.pitot_hold.get_or_insert((self.asi, alt));
             ias = (a0 + (alt - h0) / 100.0).max(0.0);
         } else {

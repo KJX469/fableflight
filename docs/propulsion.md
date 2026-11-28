@@ -125,6 +125,37 @@ angle β at 75% radius. The tables are cached per geometry.
 | `p_max`, `ab_theta` | burner pressure limit as a δ0 (0: none), afterburner's θ0 margin past the core's limit |
 | `nozzle_z`, `mounts` | nozzle station; each engine's nozzle and thrust line |
 
+## Turboprops (`turboprop.rs`)
+
+A gas turbine turning a constant-speed propeller (the shared one, `prop.rs`)
+through a reduction gearbox. The data is an `Engine::Fan` with a
+`Turboprop`: its `n1_rpm` is the propeller's governed revs, `spool` how
+quickly the power follows the lever, and `reverse` the reverse thrust as a
+fraction of the static forward thrust.
+
+- **Power.** The turbine runs at constant revs in flight; the lever sets its
+  power. The most it can give is the lesser of its thermodynamic power,
+  `shp` × δ0/θ0 (at a fixed turbine temperature the mass flow goes as
+  δ0/√θ0 and the work per kilogram falls as the inlet warms), and the
+  gearbox's torque limit at the governed revs, `shp_limit`. An engine rated
+  above its gearbox, as the T56 is, holds the limit as a flat rating to a
+  couple of thousand feet and on hot days. Flight idle is `idle_power` of
+  the available power. Below about 60% revs the compressor cannot feed it.
+- **Propeller.** The governor holds `rpm[1]` whenever the engine runs; it
+  needs oil pressure, so shut down the blades feather. The turbine's
+  torque is its power over the propeller's speed, against the blades' own,
+  through the inertia of propeller, gearbox and turbine together. In flight
+  at idle the propeller windmills on the governor and drags.
+- **Exhaust.** `jet` newtons of residual thrust at rated power, static,
+  fading with speed.
+- **Fuel.** `psfc` at rated power, with a part-power penalty: the flow is
+  `psfc` × (0.7 P + 0.3 P_available), so it burns about a third of its
+  full-power flow at ground idle.
+- **Starting.** The starter turns it to about 60% revs; it lights above 20%
+  with fuel and ignition.
+- **Reverse.** Behind the reversing detent the blades' forward thrust gives
+  way to `reverse` × the static thrust × the power fraction.
+
 ## On the airframe (`unit.rs`, `plane.rs`)
 
 Each `Unit` takes the cockpit's levers (`Levers`), or its own thrust lever
@@ -147,7 +178,11 @@ reference CG.
 
 ## Not modelled yet
 
-- Carburettor ice.
+- Carburettor ice as such: the icing model (`icing.rs`) scales a piston
+  engine's power, and the carb heat lever only warms the intake air.
+- A turboprop's beta range in the blade tables (its reverse is a fraction
+  of the static thrust), its condition levers, and its propellers' wash
+  over the wing and tail.
 - Per-engine levers and hotspots in the cockpits: every engine follows the
   cockpit's levers unless code sets `Unit::lever`.
 - A downloaded aircraft flies its engines on its base type's mounts.

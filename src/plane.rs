@@ -11,7 +11,8 @@
 //! `damage.rs` describes what has been knocked off. Trees, rooftops, the
 //! ground, over-speed and over-G all take parts off the airframe here, and
 //! the aircraft flies on (as best it can) with what is left.
-use crate::aero;
+use std::sync::atomic::{AtomicU64, Ordering};
+use crate::{aero};
 use crate::aircraft::{Engine, Part, Spec, MAX_GEAR};
 use crate::airframe::{Anim, Drive, Input, Piece, Role, G_ENGINE, G_FUSE, G_LWING, G_RWING, G_TAIL};
 use crate::crash::Rng;
@@ -21,9 +22,25 @@ use crate::geo;
 use crate::world::{TreeRef, World};
 use glam::{DMat3, DQuat, DVec3, Mat4, Vec3};
 
+mod heli;
 mod rocket;
 #[cfg(test)]
 mod modes;
+
+/// The fly-by-wire's control effectiveness (`Plane::fcs`): for each axis, the
+/// surface's moment per unit about its neutral and where it stands, and the
+/// flight condition and surfaces it was worked out at.
+#[derive(Clone, Copy, Debug)]
+struct FcsJac {
+    col: [(f64, f64); 3],
+    age: f64,
+    q: f64,
+    alpha: f64,
+    beta: f64,
+    mach: f64,
+    config: f64,
+    surf: DVec3,
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Controls {
@@ -43,6 +60,9 @@ pub struct Controls {
     /// a throttle lever's position (0..1), which then sets the power
     /// outright instead of `throttle` moving it
     pub throttle_set: Option<f64>,
+    /// a lever's position past the military detent (0..1 of the afterburner
+    /// range), from a throttle axis; none: the keys push it through the detent.
+    pub reheat_set: Option<f64>,
 }
 
 /// An aircraft ploughing into a building after hitting its wall. It does not
@@ -133,9 +153,6 @@ pub struct Plane {
     pub wind: DVec3,
     /// how rough the air is here (set by the caller from the weather each frame)
     pub air: Air,
-    /// the day's atmosphere: sea-level pressure and temperature deviation
-    /// (set by the caller from the weather each frame; standard by default)
-    pub atmos: Atmos,
     /// the turbulent part of the air's motion (planet frame), on top of `wind`
     pub gust: DVec3,
     /// rotational gusts (body frame, rad/s): the air rolling, pitching and yawing across the airframe
@@ -178,6 +195,14 @@ pub struct Plane {
     pub parking_brake: bool,
     pub toe_brake: [f64; 2],
     pub landing_lights: bool,
+    /// ice on the airframe, the air it builds in, and the heat against it (icing.rs)
+    pub ice: crate::icing::Ice,
+    pub ice_env: crate::icing::Env,
+    pub pitot_heat: bool,
+    pub anti_ice: bool,
+    pub carb_heat: bool,
+    /// a pushback tug at the nose wheel: the speed it pushes back at (m/s), none when not hooked up
+    pub tow: Option<f64>,
     /// A two-engine jet's L and R fuel control switches ([0]) and battery
     /// switches ([1]) work the one shared `ignition` / `sys.elec.master`:
     /// the shared state is on while either switch of its pair is. True: that
@@ -190,9 +215,8 @@ pub struct Plane {
     /// each engine on its own (propulsion/): its lever, state and loads
     pub engines: Vec<crate::propulsion::unit::Unit>,
     /// the auto-mixture assist holds the best mixture for the power (on by
-    /// default, as the auto-trim is); carburettor heat (0..1)
+    /// default, as the auto-trim is)
     pub auto_mixture: bool,
-    pub carb_heat: f64,
     pub cowl_flaps: f64,
     auto_start: f64,
     /// the electrical system and the failures (systems.rs)
@@ -201,8 +225,12 @@ pub struct Plane {
     pub payload: f64,
     /// a jet's fan speed, fraction of 100% N1
     pub n1: f64,
-    /// how far the afterburners are lit, 0..1 (what is seen and heard of them; the thrust is immediate)
+    /// how far the afterburners are lit, 0..1: min reheat lights them at 0.3, max at 1.
     pub burner: f64,
+    /// the throttle past the military detent, 0..1 of the afterburner range (types with real reheat).
+    pub reheat: f64,
+    /// how long the throttle has been pushed against the detent (s).
+    detent: f64,
     /// which wing a stall would rather drop (slowly wandering, -1..1)
     drop: f64,
     pub rot: DQuat,
@@ -269,6 +297,9 @@ pub struct Plane {
     /// the angle of attack it flew at 50 ft, for the flare mode
     fcs_flare: f64,
     fcs_yaw: f64,
+    /// the fly-by-wire's estimate of how each surface moves the moment, kept
+    /// between steps until the flight condition or the surfaces move enough
+    fcs_jac: Option<FcsJac>,
     /// how far the fuel transfer has moved the CG (fraction of `Spec::mac`), for a rig that schedules it
     cg_shift: f64,
     pumping: bool,
@@ -382,7 +413,6 @@ impl Plane {
             vel: f * speed,
             wind: DVec3::ZERO,
             air: Air::default(),
-            atmos: Atmos::STD,
             gust: DVec3::ZERO,
             gust_rot: DVec3::ZERO,
             gusts: crate::gust::GustField::for_chord(pos.x.to_bits() ^ pos.z.to_bits().rotate_left(17), spec.wing_area / spec.b.max(1.0)),
@@ -405,19 +435,26 @@ impl Plane {
             parking_brake: false,
             toe_brake: [0.0; 2],
             landing_lights: true,
+            ice: Default::default(),
+            ice_env: Default::default(),
+            pitot_heat: false,
+            anti_ice: false,
+            carb_heat: false,
+            tow: None,
             pair_off: [[false; 2]; 2],
             fuel_selector: if spec.id == 10 { FuelSelector::Left } else { FuelSelector::Center },
             engine_hours: 1834.6,
             propeller: 1.0,
             engines: crate::propulsion::units(spec),
             auto_mixture: true,
-            carb_heat: 0.0,
             cowl_flaps: 1.0,
             auto_start: 0.0,
             sys: Default::default(),
             payload: spec.payload[0],
             n1: 0.0,
             burner: 0.0,
+            reheat: 0.0,
+            detent: 0.0,
             drop: 0.0,
             rot: DQuat::IDENTITY,
             omega: DVec3::ZERO,
@@ -501,6 +538,7 @@ impl Plane {
             fcs_hold: 0.0,
             fcs_flare: 0.0,
             fcs_yaw: 0.0,
+            fcs_jac: None,
             cg_shift: 0.0,
             pumping: false,
             strip_stall: None,
@@ -514,7 +552,7 @@ impl Plane {
         }
         // Nose up by the angle of attack that carries the weight at this speed
         // and height, and trimmed there, so it starts out in level flight.
-        let rho = p.atmos.density(alt);
+        let rho = density(alt);
         p.trim = p.alpha_level(speed, rho, 0.0);
         p.trim_strips(speed, (rho, sound_speed(alt)));
         // Power for level flight too, and the propeller (or fans) already
@@ -613,7 +651,7 @@ impl Plane {
         if let Some(rk) = self.spec.rocket() {
             return self.rocket_mass(rk).0;
         }
-        self.spec.mass + self.fuel - 0.5 * self.spec.fuel_kg + self.payload - self.spec.payload[0]
+        self.spec.mass + self.fuel - 0.5 * self.spec.fuel_kg + self.payload - self.spec.payload[0] + self.ice.mass(self.spec.wing_area)
     }
 
     /// Centre of gravity, as a fraction of the mean aerodynamic chord: where
@@ -706,7 +744,7 @@ impl Plane {
             return st[3];
         }
         let s = self.spec;
-        s.stall_alpha - s.stall_flap * self.flaps + s.stall_slat * self.slats
+        s.stall_alpha - s.stall_flap * self.flaps + s.stall_slat * self.slats - self.ice.stall_loss()
     }
 
     /// Find where the strips stall as configured now (flaps, slats, Mach),
@@ -784,18 +822,18 @@ impl Plane {
     #[allow(dead_code)]
     pub fn eas(&self) -> f64 {
         let (_, _, h) = geo::pos_to_lla(self.pos);
-        self.airspeed().length() * (self.atmos.density(h) / RHO0).sqrt()
+        self.airspeed().length() * (density(h) / RHO0).sqrt()
     }
     /// Indicated / calibrated airspeed (m/s) from pitot-static impact pressure,
     /// including compressibility (isentropic subsonic, Rayleigh pitot supersonic).
     pub fn ias(&self) -> f64 {
         let (_, _, h) = geo::pos_to_lla(self.pos);
-        cas_in(self.airspeed().length(), h, &self.atmos)
+        cas_from(self.airspeed().length(), h)
     }
     /// Mach number.
     pub fn mach(&self) -> f64 {
         let (_, _, h) = geo::pos_to_lla(self.pos);
-        self.airspeed().length() / self.atmos.sound_speed(h)
+        self.airspeed().length() / sound_speed(h)
     }
     /// How far past its speed limits it is (m/s indicated; the Mach limit counted
     /// as the same margin in speed), negative within them.
@@ -817,12 +855,16 @@ impl Plane {
         self.gear_down = gear_down || self.spec.fixed_gear();
         self.gear = if self.gear_down { 1.0 } else { 0.0 };
         let (_, _, h) = geo::pos_to_lla(self.pos);
-        let rho = self.atmos.density(h);
+        let rho = density(h);
         let v = self.airspeed().length();
         let flap_cl = self.spec.flap_cl * self.flaps;
         let a_old = self.trim;
         self.trim = self.alpha_level(v, rho, flap_cl);
-        self.trim_strips(v, (rho, self.atmos.sound_speed(h)));
+        // The power first: its slipstream over the tail moves the trim.
+        self.throttle = self.throttle_for(v, h, self.flaps, self.gear, descent);
+        self.charge = self.throttle;
+        self.settle_engine(v, h);
+        self.trim_strips(v, (rho, sound_speed(h)));
         // Pitch the nose to the new angle of attack and the flight path down the glide.
         let up = self.pos.normalize();
         let fp = (self.airspeed() - up * descent).normalize();
@@ -869,6 +911,8 @@ impl Plane {
             Input::Wheel(k) => self.wheel_rot[k as usize] as f32,
             Input::Steer => self.steer_angle() as f32,
             Input::Prop => (self.prop % std::f64::consts::TAU) as f32,
+            // (a fighter's lever reaches the military detent short of the stop; reheat is the travel past it)
+            Input::Throttle if matches!(self.spec.id, 2 | 3 | 4 | 7) => (self.throttle * 0.88 + self.reheat * 0.12) as f32,
             Input::Throttle => self.throttle as f32,
             Input::Trim => self.trim as f32,
             Input::Master => self.sys.elec.master as u8 as f32,
@@ -1211,7 +1255,7 @@ impl Plane {
         // incidence drops by p s / V, the left one's rises.
         let (_, _, h) = geo::pos_to_lla(self.pos);
         let v = self.airspeed().length().max(20.0);
-        let q = 0.5 * self.atmos.density(h) * v * v;
+        let q = 0.5 * density(h) * v * v;
         let loading = self.mass() * 9.81 / self.spec.wing_area.max(1.0);
         let tip_alpha = (self.omega.z * s / v).clamp(-0.2, 0.2);
         let roll_n = (0.5 * 4.5 * tip_alpha * q / loading).clamp(-3.0, 3.0);
@@ -1379,18 +1423,19 @@ impl Plane {
             mixture: self.mixture,
             prop: self.propeller,
             burner,
+            stage: 1.0,
             reverser: self.reverser,
             ignition: self.ignition,
             fuel: self.fuel_selector != FuelSelector::Off && self.fuel > 0.0,
             starter,
-            carb_heat: self.carb_heat,
+            carb_heat: if self.carb_heat { 1.0 } else { 0.0 },
             cowl: self.cowl_flaps,
             auto_mixture: self.auto_mixture,
         }
     }
     /// The air at height `h` and the aircraft's motion through it (body frame).
     fn flight(&self, vb: DVec3, omega: DVec3, h: f64) -> crate::propulsion::unit::Flight {
-        let (t, p) = self.atmos.at(h);
+        let (t, p) = atmosphere(h);
         crate::propulsion::unit::Flight { p, t, vb, omega }
     }
     /// Thrust (N) once the engines have settled at this throttle, flying
@@ -1459,6 +1504,8 @@ impl Plane {
                     n1 += j.n1 / n;
                     burner = burner.max(j.burner);
                 }
+                // A turboprop's n1 is its propeller's revs.
+                Kind::Turboprop { eng, prop, .. } => n1 += prop.w / eng.data.w_rated / n,
             }
         }
         (self.eng_force, self.eng_moment, self.last_thrust) = (force, moment, prop_thrust);
@@ -1499,16 +1546,21 @@ impl Plane {
     /// Drag (N) in steady flight at true airspeed `v`, height `h`.
     fn drag_level(&self, v: f64, h: f64, flaps: f64, gear: f64) -> f64 {
         let s = self.spec;
-        let qs = 0.5 * self.atmos.density(h) * v * v * s.wing_area;
+        let qs = 0.5 * density(h) * v * v * s.wing_area;
         if let Some(af) = self.airframe.as_deref() {
             // On the strips: trimmed hands off at this speed, tail load and all.
-            let air = (self.atmos.density(h), self.atmos.sound_speed(h));
+            let air = (density(h), sound_speed(h));
             let (trim, alpha) = self.trim_for(af, v, air, 1.0);
-            let body = qs * (s.cd_flap[0] * flaps + s.cd_flap[1] * flaps * flaps + s.cd_gear * gear + self.wave_cd(v / self.atmos.sound_speed(h)));
-            return self.strip_pitch(af, v, air, alpha, trim).2 + body;
+            let body = qs * (s.cd_flap[0] * flaps + s.cd_flap[1] * flaps * flaps + s.cd_gear * gear + self.wave_cd(v / sound_speed(h)));
+            let (_, lift, drag) = self.strip_pitch(af, v, air, alpha, trim);
+            // Too slow for the wing to carry the weight at all: no level flight.
+            if lift < 0.98 * self.mass() * 9.81 {
+                return f64::INFINITY;
+            }
+            return drag + body;
         }
         let cl = self.mass() * 9.81 / qs.max(1.0);
-        qs * (s.cd0 + s.k_ind * cl * cl + s.cd_flap[0] * flaps + s.cd_flap[1] * flaps * flaps + s.cd_gear * gear + self.wave_cd(v / self.atmos.sound_speed(h)))
+        qs * (s.cd0 + s.k_ind * cl * cl + s.cd_flap[0] * flaps + s.cd_flap[1] * flaps * flaps + s.cd_gear * gear + self.wave_cd(v / sound_speed(h)))
     }
     /// Throttle to hold `v` while coming down at `descent` m/s.
     fn throttle_for(&self, v: f64, h: f64, flaps: f64, gear: f64, descent: f64) -> f64 {
@@ -1644,7 +1696,7 @@ impl Plane {
             }
             _ => 1.0,
         };
-        let air = (rho, self.atmos.sound_speed(h));
+        let air = (rho, sound_speed(h));
         self.airframe = Some(af);
         self.transfer_fuel(mach, dt);
         let af = self.airframe.take().expect("a rig");
@@ -1681,7 +1733,7 @@ impl Plane {
         let el = (dm.elevator[0] * dm.stab[0] + dm.elevator[1] * dm.stab[1]) as f64 * 0.5;
         if self.auto_trim && !af.rig.fcs.g_law && el > 0.05 && self.stick.x.abs() > 0.06 && v > 15.0 {
             let level = self.up().dot(self.pos.normalize()).max(0.0);
-            let (want, _) = self.trim_for(&af, v, (rho, self.atmos.sound_speed(h)), level);
+            let (want, _) = self.trim_for(&af, v, (rho, sound_speed(h)), level);
             self.pitch_trim += (want - self.pitch_trim) * (dt * 0.5).min(1.0);
         }
         self.airframe = Some(af);
@@ -1719,6 +1771,7 @@ impl Plane {
         let fbw = (f.g_law || f.roll_rate > 0.0 || f.beta_cmd > 0.0) && !self.on_ground && v > 40.0;
         if !fbw {
             self.fcs_i = 0.0;
+            self.fcs_jac = None;
             // (Below its speed, on the ground: trimmed to where it is.)
             self.fcs_vref = v;
             // A g law hands the pitch back gently: the elevator it was
@@ -1803,6 +1856,37 @@ impl Plane {
             s[k] += h;
             (c0, (at(s, true).moment[k] - m1) / h)
         };
+        // Worked out afresh (twelve evaluations of the strips) at 10 Hz, or
+        // sooner when the flight condition or a surface has moved enough to
+        // change it; in between the last one serves, as a flight computer's
+        // scheduled gains do.
+        let config = inp.flaps + inp.slats + inp.spoilers + inp.elev_ok.iter().chain(&inp.ail_ok).sum::<f64>() + inp.fin_ok + inp.rud_ok;
+        let (alpha_now, mach) = (self.alpha, inp.mach);
+        let fresh = |j: &FcsJac| {
+            j.age < 0.1
+                && (q - j.q).abs() < 0.03 * j.q
+                && (alpha_now - j.alpha).abs() < 0.005
+                && (beta - j.beta).abs() < 0.005
+                && (mach - j.mach).abs() < 0.01
+                && (config - j.config).abs() < 1e-3
+                && (0..3).all(|k| !active[k] || (self.surf[k] - j.surf[k]).abs() < 0.02)
+        };
+        let jac = match self.fcs_jac {
+            Some(mut j) if fresh(&j) => {
+                j.age += dt;
+                j
+            }
+            _ => {
+                let mut cols = [(0.0, 0.0); 3];
+                for k in 0..3 {
+                    if active[k] {
+                        cols[k] = col(k);
+                    }
+                }
+                FcsJac { col: cols, age: dt, q, alpha: alpha_now, beta, mach, config, surf: self.surf }
+            }
+        };
+        self.fcs_jac = Some(jac);
         let need = spec.inertia * wdot + self.omega.cross(spec.inertia * self.omega) - now.moment;
         let mut target = want;
         for k in 0..3 {
@@ -1810,7 +1894,7 @@ impl Plane {
                 continue;
             }
             // (Each axis on its own surface: the cross terms are small and the loop takes them out.)
-            let (c0, c) = col(k);
+            let (c0, c) = jac.col[k];
             if c0.abs() < 1e-6 {
                 continue;
             }
@@ -2163,6 +2247,9 @@ impl Plane {
             self.prop += dt * self.prop_rate;
             return None;
         }
+        if let Some(rt) = &spec.rotor {
+            return self.step_rotor(dt, c, world, rt);
+        }
         if let Engine::Rocket(rk) = &spec.engine {
             return self.step_rocket(dt, c, world, rk);
         }
@@ -2176,6 +2263,35 @@ impl Plane {
             Some(t) => t.clamp(0.0, 1.0),
             None => (self.throttle + c.throttle * dt * 0.6).clamp(0.0, 1.0),
         };
+        // past the military detent the lever works the afterburners: pushed on
+        // against the stop for a moment with the keys, or the top of a throttle axis.
+        if spec.real_boost() {
+            match (c.reheat_set, c.throttle_set) {
+                (Some(r), _) => self.reheat = r.clamp(0.0, 1.0),
+                // (the autothrottle, the copilot and the mouse yoke set dry power only)
+                (None, Some(_)) => self.reheat = 0.0,
+                (None, None) if c.throttle > 0.0 && self.throttle >= 1.0 => {
+                    self.detent += dt;
+                    if self.detent > 0.4 {
+                        self.reheat = (self.reheat + c.throttle * dt * 0.5).min(1.0);
+                    }
+                }
+                (None, None) if c.throttle < 0.0 => {
+                    self.reheat = (self.reheat + c.throttle * dt * 1.5).max(0.0);
+                    self.detent = 0.0;
+                }
+                _ => self.detent = 0.0,
+            }
+            // the lever comes back out of reheat before it leaves military power.
+            if self.reheat > 0.0 {
+                self.throttle = 1.0;
+            }
+        } else {
+            self.reheat = 0.0;
+        }
+        let heat = crate::icing::Heat { pitot: self.pitot_heat, anti_ice: self.anti_ice, carb: self.carb_heat };
+        let tas = self.airspeed().length();
+        self.ice.step(dt, &self.ice_env, heat, tas, matches!(spec.engine, Engine::Piston(_)), self.throttle, !self.on_ground);
         // Control surfaces do not snap.
         let target = DVec3::new(c.pitch, c.yaw, c.roll);
         self.stick += (target - self.stick) * (dt * 7.0).min(1.0);
@@ -2205,7 +2321,7 @@ impl Plane {
 
         let (lat, lon, h) = geo::pos_to_lla(self.pos);
         let upw = self.pos.normalize();
-        let rho = self.atmos.density(h);
+        let rho = density(h);
         // Limits are set in indicated airspeed (the dynamic pressure the airframe feels).
         let eas_k = (rho / RHO0).sqrt();
         let ground = world.ground(lat, lon);
@@ -2214,7 +2330,7 @@ impl Plane {
         self.turbulence(dt, v_air, upw);
         let vb = self.rot.inverse() * self.airspeed();
         let v = vb.length();
-        let mach = v / self.atmos.sound_speed(h);
+        let mach = v / sound_speed(h);
         let mut force_b = DVec3::ZERO;
         let mut wdot = DVec3::ZERO;
         let q = 0.5 * rho * v * v;
@@ -2228,7 +2344,7 @@ impl Plane {
         // A braking parachute (`spoilers` is how far it has blossomed): too
         // fast and it tears away; nearly stopped, it is let go before it drags.
         if let (Some(ch), true) = (&spec.chute, self.speedbrake > 0.0) {
-            let ias = cas_in(v_air, h, &self.atmos);
+            let ias = cas_from(v_air, h);
             if ias > ch.v_max * 1.05 {
                 self.drop_chute();
                 self.note("DRAG CHUTE TORN AWAY (OVERSPEED)");
@@ -2275,9 +2391,12 @@ impl Plane {
                 _ => 1.0,
             };
             let (cl, cd) = lift_drag(spec, alpha, beta, flap_cl, stall, self.flaps, self.gear, self.spoilers, ge);
+            // ice spoils the leading edges: less lift, more drag.
+            let cl = cl * self.ice.lift_k();
             // Ragged stumps and missing fairings all drag.
             let rag = ((spec.span - dm.wing[0]) + (spec.span - dm.wing[1])) as f64 / k as f64;
             let cd = cd
+                + self.ice.drag_add()
                 // An open canopy: the cockpit is a hole in the airframe.
                 + 0.03 * self.canopy
                 + spec.chute.as_ref().map_or(0.0, |ch| ch.cda * self.spoilers / area)
@@ -2406,7 +2525,9 @@ impl Plane {
             }
             let cranking = (if jet { self.starter_on } else { c.starter || self.auto_start > 0.0 }) && self.sys.powered();
             self.cranking = cranking && !jet;
-            let mut lv = self.levers(c.boost && spec.real_boost(), cranking);
+            // Past the military detent (or the boost key: max at once), the afterburners.
+            let mut lv = self.levers((c.boost || self.reheat > 0.0) && spec.real_boost(), cranking);
+            lv.stage = if c.boost { 1.0 } else { self.reheat };
             if reversing {
                 lv.throttle = 0.75;
             }
@@ -2418,7 +2539,9 @@ impl Plane {
             for (i, u) in self.engines.iter_mut().enumerate() {
                 // A failure takes the first engine (the only one, on a single).
                 u.failed = fail && i == 0;
-                u.step(&lv, &fl, eng, blades, dt);
+                // (Carburettor ice robs a piston engine of power: icing.rs.)
+                let ice = if matches!(u.kind, crate::propulsion::unit::Kind::Piston { .. }) { self.ice.engine_k(false) } else { 1.0 };
+                u.step(&lv, &fl, eng * ice, blades, dt);
                 if arcade != 1.0 {
                     u.out.force *= arcade;
                     u.out.moment *= arcade;
@@ -2430,6 +2553,7 @@ impl Plane {
                 let up = self.engines.iter().all(|u| match &u.kind {
                     crate::propulsion::unit::Kind::Piston { prop, .. } => u.out.running && prop.w > 50.0,
                     crate::propulsion::unit::Kind::Jet(j) => j.running && j.n1 > 0.95 * j.data.idle[0],
+                    crate::propulsion::unit::Kind::Turboprop { eng, prop, .. } => eng.running && prop.w > 0.6 * eng.data.w_rated,
                 });
                 if up {
                     (self.starter_on, self.auto_start) = (false, 0.0);
@@ -2509,6 +2633,11 @@ impl Plane {
         let cranking = !self.running && (c.starter || self.auto_start > 0.0 || self.starter_on);
         self.sys.update(dt, charging, cranking, true);
 
+        // a pushback tug holds the speed it is set to, backwards (body +z is aft).
+        if let Some(v) = self.tow {
+            let vg = self.rot.inverse() * self.vel;
+            force_b += DVec3::Z * (mass * 1.5 * (v - vg.z)).clamp(-0.25 * mass * 9.81, 0.25 * mass * 9.81);
+        }
         // Ground contact.
         let mut force_w = self.rot * force_b - upw * (mass * 9.81);
         let mut torque_b = DVec3::ZERO;
@@ -2826,6 +2955,37 @@ impl Plane {
                     let pen_n = pen * nrm.dot(upw).max(0.1);
                     let pv = self.vel + self.rot * self.omega.cross(r);
                     let vn = pv.dot(nrm);
+                    // a float on water: buoyant by how deep it sits, the hump of
+                    // the bow wave to get over before it planes on its step, the
+                    // keel against sliding sideways, the water rudders steering.
+                    if water && spec.floats {
+                        if vn < -(leg.fold_vn + 3.0) {
+                            self.lose_gear(gi, "HARD WATER LANDING");
+                            continue;
+                        }
+                        self.on_ground = true;
+                        touching[gi] = true;
+                        self.compress[gi] = pen_n.min(leg.travel);
+                        let nf = (pen_n * leg.k - vn * leg.c).clamp(0.0, leg.nf_max);
+                        let mut fwd = (self.forward() - nrm * self.forward().dot(nrm)).normalize_or_zero();
+                        if leg.steer != 0.0 && pv.length() < 12.0 {
+                            fwd = DQuat::from_axis_angle(nrm, -self.steer_angle() * leg.steer) * fwd;
+                        }
+                        let side = fwd.cross(nrm);
+                        let (vl, vs) = (pv.dot(fwd), pv.dot(side));
+                        let hump = 1.0 + 6.0 * (-((vl.abs() - 8.0) / 4.5).powi(2)).exp();
+                        let f_long = -vl * 55.0 * hump - vl * vl.abs() * 2.5;
+                        let keel = crate::gear::keel_k(loads[gi]);
+                        let f_side = (-vs * keel).clamp(-leg.mu * nf.max(500.0), leg.mu * nf.max(500.0));
+                        let f = nrm * nf + side * f_side + fwd * f_long * (nf / (mass * 9.81 * 0.25)).clamp(0.2, 2.0);
+                        force_w += f;
+                        torque_b += r.cross(self.rot.inverse() * f);
+                        self.wheel_spin[gi] = 0.0;
+                        if pv.length() > 4.0 && self.splashes.len() < 64 {
+                            self.splashes.push((p, pv * 0.5 + nrm * (1.0 + pv.length() * 0.08)));
+                        }
+                        continue;
+                    }
                     // Wheels do nothing in water or against a wall, and a leg driven
                     // in far too hard just goes: the airframe takes the rest.
                     if water || (building.is_some() && pen > 1.0) || pen_n > leg.travel * 4.0 + 0.8 {
@@ -2858,7 +3018,9 @@ impl Plane {
                     let brake = if leg.brakes { self.brake_pressure(c, leg.at.x) } else { 0.0 };
                     let grip = crate::gear::grip(leg, surface, &self.ground_wx, self.water, pv.length(), self.wheels[gi].skid);
                     let w0 = loads[gi];
-                    let push = crate::gear::contact(&crate::gear::Contact { leg, w0, pen: pen_n, v: pv, n: nrm, heading: fwd, brake, grip, dt }, &mut self.wheels[gi], &mut self.wheel_spin[gi]);
+                    let touch = crate::gear::Contact { leg, w0, pen: pen_n, v: pv, n: nrm, heading: fwd, brake, grip, dt };
+                    // (a float on land does not roll: it slides on its keel)
+                    let push = if spec.floats { crate::gear::pontoon(&touch) } else { crate::gear::contact(&touch, &mut self.wheels[gi], &mut self.wheel_spin[gi]) };
                     let f = push.f;
                     let (vs, nf) = (push.across, push.nf);
                     force_w += f;
@@ -2983,7 +3145,7 @@ impl Plane {
             }
         }
         let _ = eas_k;
-        let vc = cas_in(v, h, &self.atmos);
+        let vc = cas_from(v, h);
         let excess = self.excess(vc, mach);
         let over = (excess - (spec.flutter_v - spec.vne)).max(0.0) as f32;
         self.dmg.flutter = (self.dmg.flutter + (over * 0.035 - 0.25) * dt as f32).max(0.0);
@@ -3259,24 +3421,79 @@ const ISA_LAYERS: [(f64, f64); 7] = [
     (84_852.0, -0.0020),
 ];
 
+/// the day's air: sea-level pressure (pa) and how much warmer than standard
+/// it is (k), set from the weather each frame (`set_air`). standard until then.
+static AIR_P0: AtomicU64 = AtomicU64::new(101_325f64.to_bits());
+static AIR_DT: AtomicU64 = AtomicU64::new(0f64.to_bits());
+
+/// the day's qnh (hpa) and its sea-level temperature off standard (k). the
+/// lapse rates stay standard, so the whole column is that much warmer or colder.
+pub fn set_air(qnh_hpa: f64, isa_dev: f64) {
+    AIR_P0.store((qnh_hpa.clamp(850.0, 1100.0) * 100.0).to_bits(), Ordering::Relaxed);
+    AIR_DT.store(isa_dev.clamp(-60.0, 45.0).to_bits(), Ordering::Relaxed);
+}
+
+/// the day's air as set: sea-level pressure (pa), temperature off standard (k).
+pub fn air_now() -> (f64, f64) {
+    (f64::from_bits(AIR_P0.load(Ordering::Relaxed)), f64::from_bits(AIR_DT.load(Ordering::Relaxed)))
+}
+
+/// Temperature (K) and pressure (Pa) at geometric altitude `h` (m) in the
+/// day's air (`set_air`; the USSA 1976 until set).
+pub(crate) fn atmosphere(h: f64) -> (f64, f64) {
+    let (p0, dt) = air_now();
+    atmosphere_in(h, p0, dt)
+}
+
+/// pressure altitude (m): where the standard atmosphere has the pressure
+/// found at `h` in the day's air. what an altimeter set to 1013 reads.
+pub fn pressure_alt(h: f64) -> f64 {
+    let (p0, dt) = air_now();
+    pressure_alt_in(h, p0, dt)
+}
+
+/// what an altimeter set to `setting` (hpa) reads at `h` (m): the pressure
+/// altitude less the standard height of the setting. a cold day reads high.
+pub fn indicated_alt(h: f64, setting_hpa: f64) -> f64 {
+    pressure_alt(h) - std_height(setting_hpa * 100.0)
+}
+
+/// `pressure_alt` in the air given by `p0` (pa) and `dt` (k).
+pub(crate) fn pressure_alt_in(h: f64, p0: f64, dt: f64) -> f64 {
+    std_height(atmosphere_in(h, p0, dt).1)
+}
+
+/// the height (m) of pressure `p` (pa) in the standard atmosphere, to a millimetre.
+fn std_height(p: f64) -> f64 {
+    let (mut lo, mut hi) = (-2_000.0f64, 90_000.0f64);
+    for _ in 0..27 {
+        let mid = 0.5 * (lo + hi);
+        if atmosphere_in(mid, 101_325.0, 0.0).1 > p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// Temperature (K) and pressure (Pa) at geometric altitude `h` (m), using
-/// the USSA 1976 geopotential layers. Above 84.852 km, continue isothermally
+/// the USSA 1976 geopotential layers from sea-level pressure `p0` and a
+/// sea-level temperature `dt` off standard. Above 84.852 km, continue isothermally
 /// from the last tabulated layer; aircraft performance checks stay well below
 /// this extension, while it avoids freezing density for high rocket flights.
-pub(crate) fn atmosphere(h: f64) -> (f64, f64) {
+pub(crate) fn atmosphere_in(h: f64, p0: f64, dt: f64) -> (f64, f64) {
     const G0: f64 = 9.80665;
     const R_AIR: f64 = 287.05287;
     const EARTH_RADIUS: f64 = 6_356_766.0;
-    const P0: f64 = 101_325.0;
-    const T0: f64 = 288.15;
 
     // The standard tables use geopotential altitude; convert the simulator's
     // geometric altitude before selecting a layer.
     let h = h.max(-500.0);
     let z = EARTH_RADIUS * h / (EARTH_RADIUS + h);
     let mut base_z = 0.0;
-    let mut base_t = T0;
-    let mut base_p = P0;
+    let mut base_t = 288.15 + dt;
+    let mut base_p = p0;
 
     for &(top_z, lapse) in &ISA_LAYERS {
         let layer_z = z.min(top_z);
@@ -3301,20 +3518,18 @@ pub(crate) fn atmosphere(h: f64) -> (f64, f64) {
     (base_t, p)
 }
 
-/// Air density (kg/m³) at geometric altitude `h` (m) in the USSA 1976.
+/// Air density (kg/m³) at geometric altitude `h` (m) in the day's air.
 pub fn density(h: f64) -> f64 {
     let (t, p) = atmosphere(h);
     p / (287.05287 * t)
 }
 
-/// Static pressure as a fraction of sea level's, in the USSA 1976.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Static pressure as a fraction of standard sea level's, in the day's air.
 pub fn pressure_ratio(h: f64) -> f64 {
     atmosphere(h).1 / 101_325.0
 }
 
-/// Speed of sound (m/s) at geometric altitude `h` in the USSA 1976.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Speed of sound (m/s) at geometric altitude `h` in the day's air.
 pub fn sound_speed(h: f64) -> f64 {
     let (t, _) = atmosphere(h);
     (1.4 * 287.05287 * t).sqrt()
@@ -3323,24 +3538,17 @@ pub fn sound_speed(h: f64) -> f64 {
 /// Calibrated airspeed (m/s) from true airspeed `v` (m/s) and altitude `h` (m),
 /// via compressible impact pressure (isentropic subsonic, Rayleigh pitot supersonic).
 pub fn cas_from(v: f64, h: f64) -> f64 {
-    cas_in(v, h, &Atmos::STD)
-}
-
-/// Calibrated airspeed (m/s) in the air mass `atm`: the pitot-static impact
-/// pressure is the day's (its static pressure and speed of sound), and the
-/// calibration is to the standard sea level's, as an airspeed indicator is.
-pub fn cas_in(v: f64, h: f64, atm: &Atmos) -> f64 {
     if !v.is_finite() || v <= 0.0 {
         return 0.0;
     }
-    let m = v / atm.sound_speed(h);
+    let m = v / sound_speed(h);
     let qc_p = if m < 1.0 {
         (1.0 + 0.2 * m * m).powf(3.5) - 1.0
     } else {
         // Rayleigh pitot formula for gamma = 1.4: (1.2^3.5 * 6^2.5) = 166.921580093...
         166.921_580_093 * m.powi(7) / (7.0 * m * m - 1.0).powf(2.5) - 1.0
     };
-    let qc_p0 = (qc_p * atm.pressure_ratio(h)).max(0.0);
+    let qc_p0 = (qc_p * pressure_ratio(h)).max(0.0);
     let a0 = sound_speed(0.0);
     // Subsonic calibrated airspeed up to Mach 1 at sea level (1.2^3.5 - 1).
     if qc_p0 <= 0.892_929_158_7 {
@@ -3437,81 +3645,6 @@ impl StateSnapshot {
     }
 }
 
-/// The air mass of the day: the standard atmosphere moved by the sea-level
-/// pressure (QNH) and warmed or cooled by a temperature deviation that holds
-/// at every height (the "ISA+15" of a performance chart). A hot day or a low
-/// QNH thins the air at a given height: the wing and the engine need more
-/// true airspeed and get less power, as at a high, hot airfield. `STD` is the
-/// standard atmosphere itself, exactly as `density`, `sound_speed` and
-/// `pressure_ratio` give it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Atmos {
-    /// sea-level pressure, hPa
-    pub qnh: f64,
-    /// temperature less the standard atmosphere's at the same height, K
-    pub isa_dev: f64,
-}
-
-impl Default for Atmos {
-    fn default() -> Self {
-        Self::STD
-    }
-}
-
-impl Atmos {
-    pub const STD: Atmos = Atmos { qnh: 1013.25, isa_dev: 0.0 };
-
-    /// A deviation from the temperature `temp_c` (°C) measured at `elev_m` (m).
-    pub fn from_surface(qnh: f64, temp_c: f64, elev_m: f64) -> Self {
-        let (t_std, _) = atmosphere(elev_m);
-        Self { qnh, isa_dev: (temp_c + 273.15 - t_std).clamp(-60.0, 60.0) }
-    }
-
-    /// Temperature (K) and pressure (Pa) at geometric height `h` (m).
-    pub fn at(&self, h: f64) -> (f64, f64) {
-        if *self == Self::STD {
-            return atmosphere(h);
-        }
-        // The pressure is the standard atmosphere's at the pressure altitude,
-        // the height above where its pressure is the QNH (below its own sea
-        // level on a high-pressure day): that is what the QNH means, an
-        // altimeter set to it reads the field's elevation whatever the
-        // temperature. (So an altimeter's own error in hot or cold air,
-        // reading low or high far above the field, is not modelled.)
-        let z0 = 44_330.77 * (1.0 - (self.qnh.clamp(850.0, 1100.0) / 1013.25).powf(0.190_263));
-        let (t_h, _) = atmosphere(h);
-        let (_, p) = atmosphere(z0 + h);
-        ((t_h + self.isa_dev).max(100.0), p)
-    }
-
-    /// Air density (kg/m³) at geometric height `h` (m).
-    pub fn density(&self, h: f64) -> f64 {
-        let (t, p) = self.at(h);
-        p / (287.05287 * t)
-    }
-
-    /// Static pressure as a fraction of the standard sea level's.
-    pub fn pressure_ratio(&self, h: f64) -> f64 {
-        self.at(h).1 / 101_325.0
-    }
-
-    /// Speed of sound (m/s) at geometric height `h`.
-    pub fn sound_speed(&self, h: f64) -> f64 {
-        (1.4 * 287.05287 * self.at(h).0).sqrt()
-    }
-
-    /// Density altitude (m): the standard-atmosphere height with this density.
-    pub fn density_altitude(&self, h: f64) -> f64 {
-        let rho = self.density(h);
-        let (mut lo, mut hi) = (-2_000.0, 30_000.0);
-        for _ in 0..50 {
-            let mid = 0.5 * (lo + hi);
-            if density(mid) > rho { lo = mid } else { hi = mid }
-        }
-        0.5 * (lo + hi)
-    }
-}
-
 /// The intact airframe's lift and drag coefficients (wave drag and the
 /// damage's own drag are added in `Plane::step`). `flap_cl`: the lift the
 /// flaps add as they are now; `stall`: how far into the stall (0..1); `ge`:
@@ -3554,6 +3687,39 @@ mod tests {
     use super::*;
     use crate::aircraft::{b747, c172};
     use std::sync::Arc;
+
+    #[test]
+    fn the_days_air_shifts_the_atmosphere() {
+        // standard when nothing is set, so every check flown at isa still is.
+        for h in [0.0, 1_500.0, 11_000.0, 20_000.0] {
+            assert_eq!(atmosphere(h), atmosphere_in(h, 101_325.0, 0.0));
+            assert!((pressure_alt_in(h, 101_325.0, 0.0) - h).abs() < 0.5, "{h}");
+        }
+        // a hot day high up: at 5000 ft and isa+20 the wing and engine feel
+        // nearly 7000 ft.
+        let rho = |h: f64, dt: f64| {
+            let (t, p) = atmosphere_in(h, 101_325.0, dt);
+            p / (287.05287 * t)
+        };
+        let hot = rho(1_524.0, 20.0);
+        let (mut lo, mut hi) = (0.0, 6_000.0);
+        for _ in 0..40 {
+            let m = 0.5 * (lo + hi);
+            if rho(m, 0.0) > hot { lo = m } else { hi = m }
+        }
+        // the rule of thumb works from the pressure altitude: 120 ft per degree above standard there.
+        let pa = pressure_alt_in(1_524.0, 101_325.0, 20.0);
+        let warm = atmosphere_in(1_524.0, 101_325.0, 20.0).0 - atmosphere_in(pa, 101_325.0, 0.0).0;
+        let rule_ft = pa * 3.28084 + 118.8 * warm;
+        let da_ft = lo * 3.28084;
+        assert!((da_ft - rule_ft).abs() < 250.0 && da_ft > 6_500.0, "density altitude {da_ft:.0} ft, rule {rule_ft:.0} ft");
+        // a low qnh: the altimeter on 1013 reads about 27 ft per hpa high at the field.
+        let pa_ft = pressure_alt_in(0.0, 100_300.0, 0.0) * 3.28084;
+        assert!((270.0..290.0).contains(&pa_ft), "{pa_ft:.0} ft");
+        // and a cold day reads high aloft: the true altitude is below the indicated one.
+        let cold = pressure_alt_in(3_000.0, 101_325.0, -20.0);
+        assert!(cold > 3_150.0, "{cold:.0} m");
+    }
 
     const C172: &Spec = &c172::SPEC;
     const B747: &Spec = &b747::SPEC;
@@ -3636,70 +3802,6 @@ mod tests {
         println!("yaw acceleration from the propeller: {kick:.3} rad/s² (expected {want:.3})");
         assert!(kick > 0.0, "nose left");
         assert!((kick / want - 1.0).abs() < 0.1);
-    }
-
-    #[test]
-    fn the_days_atmosphere_moves_density_and_pressure() {
-        // Standard is standard, exactly.
-        for h in [0.0, 1_500.0, 11_000.0, 30_000.0] {
-            assert_eq!(Atmos::STD.density(h), density(h));
-            assert_eq!(Atmos::STD.sound_speed(h), sound_speed(h));
-        }
-        // The QNH is the pressure at sea level.
-        for q in [980.0, 1013.25, 1040.0] {
-            let a = Atmos { qnh: q, isa_dev: 0.0 };
-            assert!((a.at(0.0).1 / 100.0 - q).abs() < 0.05, "QNH {q}");
-        }
-        // About 27 ft (8.2 m) of height per hPa near sea level.
-        let low = Atmos { qnh: 1003.25, isa_dev: 0.0 };
-        let dh = (Atmos::STD.at(0.0).1 - low.at(0.0).1) / (density(0.0) * 9.80665) / 10.0;
-        assert!((dh - 8.3).abs() < 0.3, "{dh} m per hPa");
-        // A hot day: ISA+20 at sea level is a density altitude of about
-        // 2,400 ft (the 120 ft per °C rule), and the speed of sound is higher.
-        let hot = Atmos { qnh: 1013.25, isa_dev: 20.0 };
-        let da = hot.density_altitude(0.0) * 3.28084;
-        assert!((2_200.0..2_700.0).contains(&da), "density altitude {da:.0} ft");
-        assert!(hot.sound_speed(0.0) > sound_speed(0.0) + 10.0);
-        // The pressure is the QNH's at any temperature; the air is thinner.
-        assert_eq!(hot.at(3_000.0).1, Atmos::STD.at(3_000.0).1);
-        assert!(hot.density(3_000.0) < density(3_000.0));
-        // A high, hot field: Denver (1,655 m) at 35 °C with standard pressure
-        // is about 8,850 ft density altitude (the FAA's formula, dry air).
-        let denver = Atmos::from_surface(1013.25, 35.0, 1_655.0);
-        let da = denver.density_altitude(1_655.0) * 3.28084;
-        assert!((8_650.0..9_050.0).contains(&da), "Denver {da:.0} ft");
-    }
-
-    #[test]
-    fn the_airspeed_indicator_reads_the_days_air() {
-        // Standard air: the same as the standard formula.
-        assert_eq!(cas_in(60.0, 1_000.0, &Atmos::STD), cas_from(60.0, 1_000.0));
-        // At sea level on a standard day, CAS is the true airspeed.
-        assert!((cas_from(50.0, 0.0) - 50.0).abs() < 0.05);
-        // The same true airspeed in hot or low-pressure air is less indicated
-        // (thinner air, less impact pressure): ISA+30 is about 5% less.
-        let hot = Atmos { qnh: 1013.25, isa_dev: 30.0 };
-        let low = Atmos { qnh: 980.0, isa_dev: 0.0 };
-        let (s, h, l) = (cas_from(60.0, 0.0), cas_in(60.0, 0.0, &hot), cas_in(60.0, 0.0, &low));
-        assert!(h < s * 0.97 && h > s * 0.93, "{s} {h}");
-        assert!(l < s && l > s * 0.97, "{s} {l}");
-        // A plane flying in that air shows it.
-        let mut p = Plane::spawn(C172, 0.6, -2.1, 0.0, 0.0, 60.0);
-        let std_ias = p.ias();
-        p.atmos = hot;
-        assert!(p.ias() < std_ias * 0.97);
-    }
-
-    #[test]
-    fn engines_make_less_on_a_hot_day() {
-        for spec in [C172, B747] {
-            let mut p = Plane::spawn(spec, 0.6, -2.1, 0.0, 0.0, 0.0);
-            let std = p.thrust(1.0, 30.0, 0.0);
-            p.atmos = Atmos { qnh: 1013.25, isa_dev: 30.0 };
-            let hot = p.thrust(1.0, 30.0, 0.0);
-            println!("{}: static thrust {std:.0} N standard, {hot:.0} N at ISA+30", spec.name);
-            assert!(hot < std * 0.97 && hot > std * 0.8);
-        }
     }
 
     #[test]
@@ -3788,7 +3890,7 @@ mod tests {
                 // the stick does a lot at Mach 1: the test pilot goes gently
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none());
                 if i as f64 * dt > 60.0 {
                     gmax = gmax.max((p.g_load - 1.0).abs());
@@ -3868,7 +3970,7 @@ mod tests {
                 // the stick does a lot at speed: the test pilot goes gently
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none());
                 if i as f64 * dt > 60.0 {
                     gmax = gmax.max((p.g_load - 1.0).abs());
@@ -3900,7 +4002,7 @@ mod tests {
             // hold the speed with the nose
             let v = p.airspeed().length();
             let roll_err = -p.right().dot(p.pos.normalize());
-            let c = Controls { pitch: ((v - 180.0) * 0.02 - p.omega.x * 1.0).clamp(-0.5, 0.5), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, ..Default::default() };
+            let c = Controls { pitch: ((v - 180.0) * 0.02 - p.omega.x * 1.0).clamp(-0.5, 0.5), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, reheat_set: Some(1.0), ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none());
             vs = p.vel.dot(p.pos.normalize());
         }
@@ -3938,7 +4040,8 @@ mod tests {
             let v = p.airspeed().length();
             let thr = (0.7 + (77.0 - v) * 0.08).clamp(0.0, 1.0);
             let roll_err = -p.right().dot(p.pos.normalize());
-            let c = Controls { pitch: hold(&p).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: thr, ..Default::default() };
+            // (dry power: a throttle held at the stop no longer lights the reheat)
+            let c = Controls { pitch: hold(&p).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: thr, reheat_set: Some(0.0), ..Default::default() };
             p.throttle = thr;
             assert!(p.step(dt, &c, &w).is_none());
         }
@@ -3963,7 +4066,7 @@ mod tests {
                 // the stick does a lot at speed: the test pilot goes gently
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none());
                 if i as f64 * dt > 60.0 {
                     gmax = gmax.max((p.g_load - 1.0).abs());
@@ -4041,7 +4144,7 @@ mod tests {
             // Rotate at 190 kt to 10 degrees nose up and hold it there.
             let pitch_deg = p.forward().dot(p.pos.normalize()).asin().to_degrees();
             let pitch = if v * KT > 190.0 { ((10.0 - pitch_deg) * 0.15 - p.omega.x * 1.0).clamp(-1.0, 1.0) } else { 0.0 };
-            let c = Controls { throttle: 1.0, boost: true, pitch, ..Default::default() };
+            let c = Controls { throttle: 1.0, boost: true, reheat_set: Some(1.0), pitch, ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
             if lifted.is_none() && !p.on_ground && t > 5.0 {
                 lifted = Some(((p.pos - start).length(), v, t));
@@ -4067,7 +4170,7 @@ mod tests {
             let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
             let roll_err = -p.right().dot(p.pos.normalize());
             let pitch = ((p.ias() * KT - 450.0) * 0.004 - p.vel.dot(p.pos.normalize()) * 0.0005) * 8.0 * gentle - p.omega.x * 1.0;
-            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, ..Default::default() };
+            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, reheat_set: Some(1.0), ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none());
             t += dt;
             let (_, _, h) = geo::pos_to_lla(p.pos);
@@ -4090,7 +4193,7 @@ mod tests {
             for i in 0..(secs / dt) as usize {
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
                 top = top.max(p.mach());
                 if i as f64 * dt > 60.0 {
@@ -4136,7 +4239,7 @@ mod tests {
             let vs = p.vel.dot(p.pos.normalize());
             let pitch = if phase == 1 { ((p.eas() * KT - 450.0) * 0.004 - vs * 0.0005) * 8.0 * gentle - p.omega.x * 1.0 } else { hold(&p) * gentle };
             let roll_err = -p.right().dot(p.pos.normalize());
-            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, ..Default::default() };
+            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost: true, reheat_set: Some(1.0), ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
             t += dt;
         }
@@ -4191,7 +4294,7 @@ mod tests {
         let (mut t, mut t25) = (0.0, None);
         while t < 300.0 {
             let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
-            let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, ..Default::default() };
+            let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, reheat_set: Some(0.0), ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
             t += dt;
             if t25.is_none() && p.mach() < 2.5 {
@@ -4212,7 +4315,7 @@ mod tests {
         let mut worst: f64 = 0.0;
         for _ in 0..(120.0 / dt) as usize {
             let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
-            let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, ..Default::default() };
+            let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, reheat_set: Some(0.0), ..Default::default() };
             if p.step(dt, &c, &w).is_some() {
                 break;
             }
@@ -4273,7 +4376,7 @@ mod tests {
                 4 => up_at(&p, 450.0, gentle),
                 _ => hold(&p) * gentle,
             };
-            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, boost: true, ..Default::default() };
+            let c = Controls { pitch: pitch.clamp(-1.0, 1.0), roll: wings_level(&p), throttle: 1.0, boost: true, reheat_set: Some(1.0), ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none(), "phase {phase} at {t:.0} s: {:?}", p.notes);
             assert!(p.notes.is_empty(), "phase {phase} at {t:.0} s: {:?}", p.notes);
             t += dt;
@@ -4402,7 +4505,7 @@ mod tests {
         while t < 90.0 {
             if ticks % 12 == 0 {
                 let (pd, kt) = (pitch_deg(&p), p.vel.length() * KT);
-                c = Controls { throttle: 1.0, boost: true, ..Default::default() };
+                c = Controls { throttle: 1.0, boost: true, reheat_set: Some(1.0), ..Default::default() };
                 if kt > 200.0 {
                     pulled.get_or_insert(t);
                     // nose to 10 degrees, then to whatever holds 400 kt in the climb
@@ -4441,14 +4544,14 @@ mod tests {
             let mut p = Plane::spawn(bird, 0.6, -2.1, alt, 0.0, v);
             p.fuel = 20_000.0;
             for _ in 0..(2.0 / dt) as usize {
-                assert!(p.step(dt, &Controls { roll: 1.0, boost: alt > 20_000.0, ..Default::default() }, &w).is_none());
+                assert!(p.step(dt, &Controls { roll: 1.0, boost: alt > 20_000.0, reheat_set: Some(if alt > 20_000.0 { 1.0 } else { 0.0 }), ..Default::default() }, &w).is_none());
                 rate = rate.max(p.omega.z.abs().to_degrees());
             }
             let mut p = Plane::spawn(bird, 0.6, -2.1, alt, 0.0, v);
             p.fuel = 20_000.0;
             let mut g: f64 = 0.0;
             for _ in 0..(2.0 / dt) as usize {
-                assert!(p.step(dt, &Controls { pitch: 1.0, boost: alt > 20_000.0, ..Default::default() }, &w).is_none(), "{:?}", p.notes);
+                assert!(p.step(dt, &Controls { pitch: 1.0, boost: alt > 20_000.0, reheat_set: Some(if alt > 20_000.0 { 1.0 } else { 0.0 }), ..Default::default() }, &w).is_none(), "{:?}", p.notes);
                 g = g.max(p.g_load);
             }
             (rate, g, p.notes.clone())
@@ -4468,7 +4571,7 @@ mod tests {
             if ticks % 12 == 0 {
                 let (_, _, h) = geo::pos_to_lla(p.pos);
                 let vs = p.vel.dot(up(&p));
-                c = Controls { boost: true, ..Default::default() };
+                c = Controls { boost: true, reheat_set: Some(1.0), ..Default::default() };
                 c.roll = key(30.0 - bank_deg(&p) + p.omega.z.to_degrees() * 0.6, 1.5);
                 c.pitch = key((alt - h) * 0.02 - vs * 0.25 - p.omega.x.to_degrees() * 2.0, 1.0);
             }
@@ -4553,7 +4656,7 @@ mod tests {
                 most = most.max(pitch_deg);
             }
             let pitch = if v * KT > 199.0 { ((want - pitch_deg) * 0.25 - rate * 0.08).clamp(-1.0, 1.0) } else { 0.0 };
-            let c = Controls { throttle: 1.0, boost: true, pitch, ..Default::default() };
+            let c = Controls { throttle: 1.0, boost: true, reheat_set: Some(1.0), pitch, ..Default::default() };
             assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
             if lifted.is_none() && !p.on_ground && t > 5.0 {
                 lifted = Some(((p.pos - start).length(), v, t, pitch_deg));
@@ -4584,7 +4687,7 @@ mod tests {
                 // the stick does a lot at speed: the test pilot goes gently
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none());
                 if i as f64 * dt > 60.0 {
                     gmax = gmax.max((p.g_load - 1.0).abs());
@@ -4621,7 +4724,7 @@ mod tests {
             while p.mach() < 1.7 && t < 900.0 {
                 let gentle = (120.0 / p.airspeed().length()).powi(2).min(1.0);
                 let roll_err = -p.right().dot(p.pos.normalize());
-                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, ..Default::default() };
+                let c = Controls { pitch: (hold(&p) * gentle).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), throttle: 1.0, boost, reheat_set: Some(if boost { 1.0 } else { 0.0 }), ..Default::default() };
                 assert!(p.step(dt, &c, &w).is_none());
                 t += dt;
             }
@@ -5361,7 +5464,7 @@ mod tests {
             let mut sp = p0 - n * 1500.0;
             while t < 40.0 {
                 let src = Source { id: 1, pos: sp, vel: n * 75.0, span: 64.4, mass: 230_000.0 };
-                wk.step(0.1, t, &[src], |_| DVec3::ZERO, 0.0, p0);
+                wk.step(0.1, t, &[src], |_, _| DVec3::ZERO, |_| Some(0.0), 0.0, p0);
                 sp += n * 7.5;
                 t += 0.1;
             }
@@ -6092,10 +6195,6 @@ mod tests {
     fn performance_is_a_g650() {
         let w = empty_world();
         let s = G650;
-        let fe = match &s.engine {
-            Engine::Fan(f) => f,
-            _ => unreachable!(),
-        };
         // Cruise at FL450, Mach 0.85 (its long-range cruise), at 35.3 t: N1 in the high 80s.
         let h = 13_716.0;
         let v = 0.85 * sound_speed(h);
@@ -6165,7 +6264,7 @@ mod tests {
         p.settle_engine(v, h);
         let dt = 1.0 / 120.0;
         let mut t = 0.0;
-        while p.power * fe.n as f64 * fe.thrust < 0.9 * p.thrust(1.0, p.airspeed().length(), h) && t < 20.0 {
+        while -p.eng_force.z < 0.9 * p.thrust(1.0, p.airspeed().length(), h) && t < 20.0 {
             assert!(p.step(dt, &Controls { throttle_set: Some(1.0), ..Default::default() }, &w).is_none());
             t += dt;
         }
@@ -6434,5 +6533,291 @@ mod tests {
             let _ = p.step(dt, &Controls { pitch: 0.3, roll: -0.4, throttle: 0.8, ..Default::default() }, &w);
             assert!(p.is_finite_state());
         }
+    }
+
+    // ---------------------------------------------------------------- the Lockheed C-130H
+    // Targets, their sources and which of them are estimates: aircraft/c130/flight.rs.
+
+    const C130: &Spec = &crate::aircraft::c130::SPEC;
+    /// C-130H weights (kg): maximum normal take-off, 155,000 lb; normal
+    /// landing and maximum-effort landing, 130,000 lb.
+    const C130_MTOW: f64 = 70_307.0;
+    const C130_MLW: f64 = 58_967.0;
+
+    /// The fuel that makes a C-130H (with its usual crew and load) weigh `kg`.
+    fn c130_fuel_for(kg: f64) -> f64 {
+        let fuel = kg - C130.mass + 0.5 * C130.fuel_kg;
+        assert!(fuel >= 0.0 && fuel <= C130.fuel_kg, "{kg} kg needs {fuel} kg of fuel");
+        fuel
+    }
+
+    /// Its 1 g power-off stall (m/s, sea level) at `kg` with the flaps at `flaps` (fraction of full travel).
+    fn c130_vs(kg: f64, flaps: f64) -> f64 {
+        let s = C130;
+        let cl = s.cl0 + s.flap_cl * flaps + s.cl_a * (s.stall_alpha - s.stall_flap * flaps);
+        (2.0 * kg * 9.81 / (RHO0 * s.wing_area * cl)).sqrt()
+    }
+
+    /// In the air at `alt` and true airspeed `v`, weighing `kg`, clean and trimmed level.
+    fn c130_at(kg: f64, alt: f64, v: f64) -> Plane {
+        let mut p = Plane::spawn(C130, 0.6, -2.1, alt, 0.0, v);
+        p.fuel = c130_fuel_for(kg);
+        p.configure(0, false, 0.0);
+        p
+    }
+
+    /// Wings level and the indicated airspeed held at `kt` with the elevator (a climb at full power).
+    fn c130_climb_at(kt: f64) -> impl FnMut(&Plane) -> f64 {
+        move |p| (p.ias() * KT - kt) * 0.03 - p.omega.x * 1.0
+    }
+
+    #[test]
+    fn performance_is_a_c130h() {
+        let w = empty_world();
+        let s = C130;
+
+        // Power-off stalls (estimates: the Dash-1's charts are not public).
+        // 155,000 lb clean about 124 kt; 130,000 lb clean about 114 kt (a
+        // thunderstorm penetration at 65 kt above the power-off stall is held
+        // to 180 kt), 100% flaps about 93 kt, so a normal threshold speed
+        // (1.35 Vs) of about 125 kt, above the 106.5 kt floor.
+        let (clean, half, clean_mlw, full_mlw) =
+            (c130_vs(C130_MTOW, 0.0) * KT, c130_vs(C130_MTOW, 0.5) * KT, c130_vs(C130_MLW, 0.0) * KT, c130_vs(C130_MLW, 1.0) * KT);
+        println!("C-130H stall: {clean:.0} kt clean and {half:.0} kt 50% flaps at 155,000 lb; {clean_mlw:.0} kt clean and {full_mlw:.0} kt 100% at 130,000 lb (threshold {:.0} kt)", 1.35 * full_mlw);
+        assert!(clean > 116.0 && clean < 130.0 && half > 104.0 && half < 118.0, "{clean} {half}");
+        assert!(clean_mlw > 107.0 && clean_mlw < 120.0 && full_mlw > 87.0 && full_mlw < 99.0, "{clean_mlw} {full_mlw}");
+        assert!(1.35 * full_mlw > 106.5);
+
+        // Static thrust: 2.6-3.2 lbf per shaft horsepower at the take-off
+        // torque (19,600 in-lb, about 4,300 shp each) [est, momentum theory],
+        // about a third of the take-off weight. In the air the thrust is the
+        // propellers' power over the speed: the power it implies at 175 and
+        // 290 kt (sea level, all four) must be 4 x 4,300 shp at a propeller
+        // efficiency of 0.7-0.95 (with the little jet thrust in it).
+        let tp = Plane::spawn(s, 0.6, -2.1, 300.0, 0.0, 120.0);
+        let t0 = tp.thrust(1.0, 0.0, 0.0);
+        let shp = 4.0 * 4_300.0 * 745.7;
+        let eta = |v: f64| tp.thrust(1.0, v, 0.0) * v / shp;
+        println!("static thrust {:.0} kN ({:.0} lbf each) = {:.2} of MTOW; efficiency implied at 60, 90, 150 m/s: {:.2} {:.2} {:.2}", t0 / 1000.0, t0 / 4.0 / 4.448, t0 / (C130_MTOW * 9.81), eta(60.0), eta(90.0), eta(150.0));
+        assert!(t0 / (C130_MTOW * 9.81) > 0.29 && t0 / (C130_MTOW * 9.81) < 0.36, "{t0}");
+        assert!(eta(60.0) > 0.6 && eta(60.0) < 0.85 && eta(90.0) > 0.75 && eta(90.0) < 0.95 && eta(150.0) > 0.8 && eta(150.0) < 1.0);
+
+        // Flat out at 20,000 ft at the reference mass: 320 KTAS published;
+        // the shared density lapse is steeper than a flat-rated T56's, so it
+        // falls a little short there (see flight.rs).
+        let h = 6_096.0;
+        let mut p = c130_at(s.mass, h, 150.0);
+        let (v20, _) = fly(&mut p, &w, 300.0, 1.0, hold_alt(h));
+        println!("flat out at 20,000 ft: {:.0} KTAS ({:.0} KIAS), notes {:?}", v20 * KT, p.ias() * KT, p.notes);
+        assert!(v20 * KT > 295.0 && v20 * KT < 330.0 && p.notes.is_empty(), "{}", v20 * KT);
+        // Flat out low down (1,000 ft): about 300-315 KTAS [est from the power].
+        let h = 300.0;
+        let mut p = c130_at(s.mass, h, 140.0);
+        let (v0, _) = fly(&mut p, &w, 300.0, 1.0, hold_alt(h));
+        println!("flat out at 1,000 ft: {:.0} KTAS, {:.0} KIAS", v0 * KT, p.ias() * KT);
+        assert!(v0 * KT > 290.0 && v0 * KT < 325.0 && p.notes.is_empty(), "{}", v0 * KT);
+
+        // Climb at the maximum take-off weight, clean, 180 KIAS (its climb
+        // speed below 10,000 ft): 1,830-1,900 fpm at sea level.
+        let mut p = c130_at(C130_MTOW, 300.0, 93.0);
+        let (_, vs) = fly(&mut p, &w, 60.0, 1.0, c130_climb_at(180.0));
+        println!("climb at 155,000 lb, 180 KIAS from 1,000 ft: {:.0} fpm", vs * 196.85);
+        assert!(vs * 196.85 > 1_550.0 && vs * 196.85 < 2_250.0, "{}", vs * 196.85);
+
+        // Ceilings: 23,000 ft at 155,000 lb (the 42,000 lb payload), 33,000 ft
+        // light (here 47 t); the service ceiling is where 100 fpm is left.
+        let climb = |kg: f64, alt: f64| {
+            let mut p = Plane::spawn(s, 0.6, -2.1, alt, 0.0, 120.0);
+            p.fuel = c130_fuel_for(kg);
+            (60..200).map(|v| v as f64).map(|v| (p.thrust(1.0, v, alt) - p.drag_level(v, alt, 0.0, 0.0)) * v / (kg * 9.81)).fold(f64::MIN, f64::max) * 196.85
+        };
+        let (c23, c33) = (climb(C130_MTOW, 7_010.0), climb(47_000.0, 10_058.0));
+        println!("best climb left: {c23:.0} fpm at 23,000 ft at 155,000 lb, {c33:.0} fpm at 33,000 ft at 47 t");
+        assert!(c23 > -150.0 && c23 < 450.0 && c33 > -150.0 && c33 < 450.0, "{c23} {c33}");
+
+        // Cruise at 20,000 ft, 280 KTAS (its long-leg cruise), at the
+        // reference mass: about 4,400-5,000 lb/h (62,400 lb takes it 3,995 nm
+        // in ferry at about that speed).
+        let h = 6_096.0;
+        let mut p = c130_at(s.mass, h, 280.0 / KT);
+        let thr = p.throttle;
+        let (va, vs) = fly(&mut p, &w, 120.0, thr, hold_alt(h));
+        let lbh = p.fuel_flow * 3600.0 * 2.2046;
+        println!("cruise at 20,000 ft: {:.0} KTAS, throttle {thr:.2}, alpha {:.1} deg, vs {vs:.1} m/s, {lbh:.0} lb/h; all its fuel at that rate: {:.0} nmi", va * KT, p.alpha.to_degrees(), s.fuel_kg / p.fuel_flow * va / 1852.0);
+        assert!((va * KT - 280.0).abs() < 8.0 && thr < 0.95 && p.notes.is_empty(), "{} {thr}", va * KT);
+        assert!(lbh > 3_900.0 && lbh < 5_600.0, "{lbh}");
+        assert!(p.alpha.to_degrees() > 0.5 && p.alpha.to_degrees() < 5.0);
+
+        // Take-off fuel flow about 2,200-2,500 lb/h a engine (ESFC near 0.5), ground idle
+        // about 750 lb/h each (50 lb a minute for the four, a planning figure).
+        println!("fuel flows {:?} kg/s = {:.0} and {:.0} lb/h", s.fuel_flow, s.fuel_flow[0] * 7936.6, s.fuel_flow[1] * 7936.6);
+        assert!(s.fuel_flow[0] * 7936.6 > 2_600.0 && s.fuel_flow[0] * 7936.6 < 3_600.0);
+        assert!(s.fuel_flow[1] * 7936.6 > 8_800.0 && s.fuel_flow[1] * 7936.6 < 10_400.0);
+
+        // Turboprops answer the throttle quickly: flight idle to 90% of full
+        // thrust in a few seconds (a jet's fans take 5-8).
+        let (h, v) = (300.0, 70.0);
+        let mut p = Plane::spawn(s, 0.6, -2.1, h, 0.0, v);
+        p.throttle = 0.0;
+        p.settle_engine(v, h);
+        let dt = 1.0 / 120.0;
+        for _ in 0..60 {
+            assert!(p.step(dt, &Controls { throttle_set: Some(0.0), ..Default::default() }, &w).is_none());
+        }
+        let mut t = 0.0;
+        while -p.eng_force.z < 0.9 * p.thrust(1.0, p.airspeed().length(), h) && t < 20.0 {
+            assert!(p.step(dt, &Controls { throttle_set: Some(1.0), ..Default::default() }, &w).is_none());
+            t += dt;
+        }
+        println!("flight idle to 90% thrust: {t:.1} s");
+        assert!(t > 1.0 && t < 4.5, "{t}");
+
+        // Full aileron at 200 KIAS: boosted ailerons, light and quick for its
+        // size (60 degree banks are routine), but a transport's roll rate.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 1500.0, 0.0, 200.0 / KT * (RHO0 / density(1500.0)).sqrt());
+        let mut best: f64 = 0.0;
+        for _ in 0..(4.0 / dt) as usize {
+            assert!(p.step(dt, &Controls { roll: 1.0, ..Default::default() }, &w).is_none());
+            best = best.max(p.omega.z.abs());
+        }
+        println!("roll rate at 200 KIAS: {:.0} deg/s", best.to_degrees());
+        assert!(best.to_degrees() > 15.0 && best.to_degrees() < 32.0, "{}", best.to_degrees());
+
+        // The game's final: 100% flaps, gear down, a 3 degree glide, hands off.
+        let (va, notch) = s.approach;
+        let mut p = Plane::spawn(s, 0.6, -2.1, 400.0, 0.0, va);
+        let sink = va * 3f64.to_radians().sin();
+        p.configure(notch, true, sink);
+        let thr = p.throttle;
+        let (v, vs) = fly(&mut p, &w, 30.0, thr, |_| 0.0);
+        println!("approach: throttle {thr:.2}, {:.0} kt, {:.0} fpm, alpha {:.1} deg, 1.35 Vs + 10 = {:.0} kt", v * KT, vs * 196.85, p.alpha.to_degrees(), (1.35 * c130_vs(s.mass, 1.0)) * KT + 10.0);
+        assert!((v - va).abs() < 3.0 && (vs + sink).abs() < 1.0, "{v} {vs}");
+        assert!(!p.stalled && p.notes.is_empty());
+    }
+
+    #[test]
+    fn a_c130h_takes_off_and_climbs() {
+        let w = flat_world();
+        let s = C130;
+        // At 155,000 lb, sea level, 50% flaps (its take-off setting), full power.
+        let mut p = Plane::spawn_ground(s, 37.6, -122.37, 0.0, 0.5, 0.0);
+        p.hold = false;
+        p.t = 2.0;
+        p.fuel = c130_fuel_for(C130_MTOW);
+        p.flap_set = 1;
+        p.flaps = s.flap_frac(1);
+        let dt = 1.0 / 120.0;
+        let start = p.pos;
+        let (mut lifted, mut t, mut want, mut last, mut most) = (None, 0.0, 0.0f64, 0.0, 0.0f64);
+        let (mut at_1000, mut at_10000) = (None, None);
+        let pitch_of = |p: &Plane| p.forward().dot(p.pos.normalize()).asin().to_degrees();
+        while t < 900.0 && at_10000.is_none() {
+            let ias = p.ias() * KT;
+            let pitch_deg = pitch_of(&p);
+            let rate = (pitch_deg - last) / dt;
+            last = pitch_deg;
+            let (_, _, hh) = geo::pos_to_lla(p.pos);
+            if p.on_ground {
+                most = most.max(pitch_deg);
+            }
+            // Rotate at 115 KIAS, 2 degrees a second, to 7 until the wheels
+            // are off, then 10; once climbing, the flaps up at 150 KIAS and
+            // the climb flown at 180 KIAS.
+            let pitch = if lifted.is_some() && hh > 150.0 {
+                if ias > 150.0 {
+                    p.flap_set = 0;
+                }
+                c130_climb_at(180.0)(&p)
+            } else if ias > 115.0 {
+                want = (want.max(pitch_deg + 2.0) + 2.0 * dt).min(if p.on_ground { 7.0 } else { 10.0 });
+                ((want - pitch_deg) * 0.25 - rate * 0.08).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let roll_err = -p.right().dot(p.pos.normalize());
+            let c = Controls { throttle: 1.0, pitch: pitch.clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
+            if lifted.is_none() && !p.on_ground && !p.on_hull && t > 5.0 {
+                lifted = Some(((p.pos - start).length(), ias, t));
+            }
+            // Gear up once it is climbing away (a positive rate, clear of the
+            // runway), not on the first moment the oleos unload.
+            if lifted.is_some() && p.gear_down && hh > 10.0 && p.vel.dot(p.pos.normalize()) > 1.0 {
+                p.toggle_gear();
+            }
+            if at_1000.is_none() && hh > 304.8 {
+                at_1000 = Some(t);
+            }
+            if hh > 3_048.0 {
+                at_10000 = Some(t);
+            }
+            t += dt;
+        }
+        let (dist, vlo, tlo) = lifted.expect("it never left the ground");
+        println!("take-off at 155,000 lb: off after {dist:.0} m ({:.0} ft) and {tlo:.0} s at {vlo:.0} KIAS, at most {most:.1} deg nose up on the runway", dist * 3.28084);
+        // (a take-off run of 3,586 ft, 1,093 m, at 155,000 lb, sea level)
+        assert!(dist > 900.0 && dist < 1_300.0, "{dist}");
+        assert!(vlo > 108.0 && vlo < 132.0, "{vlo}");
+        assert!(most < 8.5, "{most}");
+        let (t1, t10) = (at_1000.expect("never reached 1,000 ft"), at_10000.expect("never reached 10,000 ft"));
+        let fuel_used = c130_fuel_for(C130_MTOW) - p.fuel;
+        println!("1,000 ft after {t1:.0} s; 10,000 ft after {:.1} min ({:.0} fpm on average from 1,000 ft), burning {:.0} lb; {:.0} KIAS, flaps {:.2}, gear {:.2}", t10 / 60.0, 9_000.0 / ((t10 - t1) / 60.0), fuel_used * 2.2046, p.ias() * KT, p.flaps, p.gear);
+        // (1,830-1,900 fpm at sea level, falling off with height: some 6-8 minutes)
+        assert!(t10 - t1 > 4.5 * 60.0 && t10 - t1 < 9.0 * 60.0, "{}", (t10 - t1) / 60.0);
+        assert!(p.flaps < 0.01 && p.gear < 0.01);
+        assert!(p.notes.is_empty() && p.dmg.gear.iter().all(|g| *g), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn a_c130h_lands_short_with_its_propellers_reversed() {
+        let w = flat_world();
+        let s = C130;
+        // Over the threshold at 50 ft and the normal threshold speed (1.35 Vs
+        // power off), 100% flaps, at 130,000 lb; then down: brakes, with and
+        // without the propellers in reverse.
+        let vth = 1.35 * c130_vs(C130_MLW, 1.0);
+        let land = |reverse: bool| {
+            let mut p = Plane::spawn(s, 37.6, -122.37, 15.24, 0.5, vth);
+            p.t = 2.0;
+            p.fuel = c130_fuel_for(C130_MLW);
+            p.configure(2, true, vth * 3f64.to_radians().sin());
+            let dt = 1.0 / 120.0;
+            let start = p.pos;
+            let (mut t, mut down, mut sink) = (0.0, None, 0.0f64);
+            // Down the glide holding the pitch attitude it was trimmed at (the
+            // thrust lines are above the centre of gravity: the power coming
+            // off pitches it up, and the pilot holds that), the flare from 20 ft.
+            let pitch_of = |p: &Plane| p.forward().dot(p.pos.normalize()).asin().to_degrees();
+            let (theta0, mut last) = (pitch_of(&p), pitch_of(&p));
+            while t < 60.0 {
+                let touched = down.is_some();
+                let (_, _, hh) = geo::pos_to_lla(p.pos);
+                let want = theta0 + if hh < 6.0 + p.wheel_height() { 3.0 } else { 0.0 };
+                let theta = pitch_of(&p);
+                let rate = (theta - last) / dt;
+                last = theta;
+                let hold = ((want - theta) * 0.25 - rate * 0.1).clamp(-1.0, 1.0);
+                let c = Controls { throttle: -1.0, brake: touched, reverse: touched && reverse, pitch: if touched { -0.1 } else { hold }, ..Default::default() };
+                let vn = p.vel.dot(p.pos.normalize());
+                assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
+                if down.is_none() && p.on_ground {
+                    down = Some((p.pos, p.ias() * KT));
+                    sink = -vn;
+                }
+                t += dt;
+            }
+            let (down, vtd) = down.expect("it never touched down");
+            let (air, roll) = ((down - start).length(), (p.pos - down).length());
+            println!("landing at 130,000 lb from 50 ft at {:.0} KIAS, reverse {reverse}: {air:.0} m to touch down at {vtd:.0} KIAS sinking {:.0} fpm, {roll:.0} m ({:.0} ft) on the runway; {:.1} m/s after 60 s, reversers {:.2}, notes {:?}", vth * KT, sink * 196.85, roll * 3.28084, p.vel.length(), p.reverser, p.notes);
+            assert!(p.vel.length() < 1.0 && p.notes.is_empty() && p.dmg.gear.iter().all(|g| *g), "{} {:?}", p.vel.length(), p.notes);
+            (air, roll)
+        };
+        let (air, roll) = land(true);
+        let (_, roll_brakes) = land(false);
+        // (some 2,750 ft, 840 m, from 50 ft at 130,000 lb with the props in
+        // reverse; 1,150-2,020 ft on the runway, by weight)
+        assert!(roll > 300.0 && roll < 700.0 && air + roll < 1_100.0, "{air} {roll}");
+        // Reversing propellers take a good share of the work off the brakes.
+        assert!(roll < 0.85 * roll_brakes, "{roll} {roll_brakes}");
     }
 }

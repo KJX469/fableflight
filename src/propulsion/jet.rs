@@ -87,6 +87,9 @@ pub struct JetIn {
     /// thrust lever (0 idle .. 1 full dry), and the afterburner asked for
     pub throttle: f64,
     pub burner: bool,
+    /// how far into the afterburner range (0 min reheat, lighting the ring
+    /// at 0.3 of its extra thrust, .. 1 max)
+    pub stage: f64,
     pub amb: Ambient,
     /// fuel control at RUN with fuel to it, and the starter turning it
     pub fuel: bool,
@@ -301,7 +304,8 @@ impl Jet {
             self.ab_wait = 0.0;
         }
         let lit = ab_ok && self.ab_wait > 0.35;
-        self.burner = if lit { (self.burner + dt / 1.5).min(1.0) } else { (self.burner - dt / 0.5).max(0.0) };
+        let want = if lit { 0.3 + 0.7 * inp.stage.clamp(0.0, 1.0) } else { 0.0 };
+        self.burner = if want > self.burner { (self.burner + dt / 1.5).min(want) } else { (self.burner - dt / 0.5).max(want) };
         let (dry_av, wet_av) = self.available(&amb);
         let theta = amb.t / super::T0;
         let frac = if self.running { self.thrust_frac() } else { 0.0 };
@@ -381,7 +385,7 @@ mod tests {
         })
     }
     fn run(j: &mut Jet, throttle: f64, burner: bool, amb: Ambient, secs: f64) -> JetOut {
-        let inp = JetIn { throttle, burner, amb, fuel: true, starter: false, reverser: 0.0, health: 1.0 };
+        let inp = JetIn { throttle, burner, stage: 1.0, amb, fuel: true, starter: false, reverser: 0.0, health: 1.0 };
         let mut o = JetOut::default();
         for _ in 0..(secs / 0.02) as usize {
             o = j.step(&inp, 0.02);
@@ -463,7 +467,7 @@ mod tests {
     fn starts_and_windmills() {
         let mut j = fan();
         let sl = Ambient::isa(0.0, 0.0, 0.0);
-        let inp = JetIn { throttle: 0.0, burner: false, amb: sl, fuel: true, starter: true, reverser: 0.0, health: 1.0 };
+        let inp = JetIn { throttle: 0.0, burner: false, stage: 1.0, amb: sl, fuel: true, starter: true, reverser: 0.0, health: 1.0 };
         for _ in 0..(40.0 / 0.02) as usize {
             j.step(&inp, 0.02);
         }
@@ -482,7 +486,7 @@ mod tests {
     fn reversers_reverse() {
         let mut j = fan();
         j.settle(0.8);
-        let inp = JetIn { throttle: 0.8, burner: false, amb: Ambient::isa(0.0, 0.0, 50.0), fuel: true, starter: false, reverser: 1.0, health: 1.0 };
+        let inp = JetIn { throttle: 0.8, burner: false, stage: 1.0, amb: Ambient::isa(0.0, 0.0, 50.0), fuel: true, starter: false, reverser: 1.0, health: 1.0 };
         let o = j.step(&inp, 0.02);
         assert!(o.thrust < 0.0);
     }
