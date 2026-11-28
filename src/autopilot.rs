@@ -68,6 +68,8 @@ pub struct Autopilot {
     /// low-speed protection is lowering the nose, high-speed raising it
     pub slow: bool,
     pub fast: bool,
+    /// the climb rate the high-speed protection holds (m/s), easing off once under
+    fast_vs: f64,
     /// integrators: angle of attack the pitch carries, crosswind correction, pitch trim, power
     i_aoa: f64,
     i_xw: f64,
@@ -77,7 +79,7 @@ pub struct Autopilot {
 
 impl Default for Autopilot {
     fn default() -> Self {
-        Autopilot { on: false, lat: Lat::Roll, vert: Vert::Pitch, hdg: 0.0, alt: 0.0, vs: 0.0, at: false, spd: 0.0, pitch_hold: 0.0, nav_cap: false, gs_cap: false, alt_cap: false, alt_hold: 0.0, slow: false, fast: false, i_aoa: 0.0, i_xw: 0.0, i_pitch: 0.0, i_thr: 0.0 }
+        Autopilot { on: false, lat: Lat::Roll, vert: Vert::Pitch, hdg: 0.0, alt: 0.0, vs: 0.0, at: false, spd: 0.0, pitch_hold: 0.0, nav_cap: false, gs_cap: false, alt_cap: false, alt_hold: 0.0, slow: false, fast: false, fast_vs: 0.0, i_aoa: 0.0, i_xw: 0.0, i_pitch: 0.0, i_thr: 0.0 }
     }
 }
 
@@ -304,11 +306,18 @@ impl Autopilot {
             self.alt_cap = false;
         }
         // High-speed protection: past 95 % of the never-exceed speed it
-        // climbs, as fast as it is over, to trade the speed for height.
+        // climbs to trade the speed for height, steeper for as long as it
+        // stays over (with the power of a Concorde low down that takes a
+        // lot), and once back under eases the climb off gently.
         let v_max = p.spec.vne * 0.95;
         self.fast = s.ias > v_max;
+        self.fast_vs = if self.fast {
+            (self.fast_vs.max(s.vs) + (s.ias - v_max) * 0.5 * dt).min(150.0)
+        } else {
+            (self.fast_vs - 3.0 * dt).max(0.0)
+        };
         let vs_want = match vs_want {
-            Some(v) if self.fast => Some(v.max(((s.ias - v_max) * 0.4).min(15.0))),
+            Some(v) if self.fast_vs > 0.0 => Some(v.max(self.fast_vs)),
             v => v,
         };
         let mut pitch_want = match vs_want {
