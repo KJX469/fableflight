@@ -444,7 +444,7 @@ pub fn lists(spec: &Spec) -> &'static [List] {
         _ if spec.fuel_kg <= 0.0 => GLIDER,
         0 => PISTON_RG,
         8 => PISTON_FIXED,
-        1 | 9 => JET,
+        1 | 9 | 12 => JET,
         6 => SST,
         2 | 3 | 4 | 7 => FIGHTER,
         _ if body.contains("747") || body.contains("650") => JET,

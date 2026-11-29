@@ -461,7 +461,7 @@ pub static SPEC: Spec = Spec {
         bpr: 0.0,
         theta_break: 1.0,
         p_max: 0.0,
-        ab_theta: 0.0,
+        ab_theta: 0.0, ram: 0.0,
         tsfc: [0.0, 0.0],
         nozzle_z: bz(EXHAUST_D[0]) as f64,
         mounts: &MOUNTS,

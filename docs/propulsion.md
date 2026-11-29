@@ -102,6 +102,9 @@ angle β at 75% radius. The tables are cached per geometry.
   past the core's temperature limit. Its own limit is the liner's and the
   nozzle's. That is how a Raptor reaches Mach 2.25 while supercruising at
   1.76.
+- **Turbo-ramjet.** `ram` (0..1) is how much of a plain afterburning
+  turbojet's loss with Mach (the √M term) its afterburner wins back by
+  burning air its inlet bleeds round the core. The SR-71's J58 has 0.5.
 - **Inlet fades.** `Spec::inlet_mach` and `Spec::dry_mach` cover a
   turbo-ramjet's inlet limit and a cruise-in-afterburner engine's dry fade.
 - **Spools.** Two spools, N2 driving N1. Each engine accelerates on a
@@ -122,7 +125,7 @@ angle β at 75% radius. The tables are cached per geometry.
 | `reverse`, `reverser_time` | reverse thrust fraction, deploy time |
 | `boost` | afterburning thrust as a multiple of dry (≥ 1.2 for an afterburner) |
 | `bpr`, `theta_break`, `tsfc` | bypass ratio, temperature limit θ0, static TSFC dry and wet |
-| `p_max`, `ab_theta` | burner pressure limit as a δ0 (0: none), afterburner's θ0 margin past the core's limit |
+| `p_max`, `ab_theta`, `ram` | burner pressure limit as a δ0 (0: none), afterburner's θ0 margin past the core's limit, the share of the wet lapse's √M loss a turbo-ramjet wins back |
 | `nozzle_z`, `mounts` | nozzle station; each engine's nozzle and thrust line |
 
 ## Turboprops (`turboprop.rs`)

@@ -104,6 +104,22 @@ elevator the g law was holding fades out over a few seconds.
 The autopilot flies a g-law aircraft through the same stick: it asks for the
 load factor that holds the climb or descent it wants.
 
+### An Airbus normal law
+
+A type with a `Spec::law` (the A350, `a350::LAW`) has the Airbus normal law
+as the command the inversion flies (`Plane::airbus_law`), in place of the
+plain g and roll-rate laws: let go, it holds the flight path and the bank (up
+to 33°); the stick asks for load and roll rate on top; and the protections
+hold it inside the envelope: angle of attack (α-prot and α-max, from the
+strips' own stall and zero-lift angles for the configuration, so it cannot be
+stalled), high speed (nose up past VMO/MMO), pitch attitude, load factor and
+bank (67°, 45° with a protection engaged, and back towards level). It takes
+the pitch and roll over from the stick over 5 s after lift-off, flies the
+flare on the `flare_alpha` mode (armed only once the law is in its flare,
+coming down), and trims the stabiliser itself (about 0.5° a second, to take
+the elevator's load off it; not on the ground, in the flare or in a
+protection), where the other g laws leave the trim alone.
+
 ## Stall
 
 Each strip stalls on its own: separation follows the section's angle past
@@ -128,7 +144,7 @@ auto-trim does. With it off, trimming is the pilot's job.
 
 ## Checking every aircraft
 
-All eleven built-in aircraft fly on rigs. The tests that hold them to it:
+Every built-in aircraft but the Starship (twelve) flies on a rig. The tests that hold them to it:
 
 - `every_aircraft_is_statically_stable_and_damped` (modes.rs): at a cruise
   point each has a lift slope, pitch and weathercock stability (a fly-by-wire
@@ -157,4 +173,8 @@ All eleven built-in aircraft fly on rigs. The tests that hold them to it:
   fly-by-wire laws' limits. Known gaps: the 747's static margin comes out
   high (about 36-39%); the Hornet approaches at 12° angle of attack, not the
   real 8.1°, as its leading-edge extensions' vortex lift is not modelled;
-  the G650 flies its approach at 5.1° (the book's 5.8°).
+  the G650 flies its approach at 5.1° (the book's 5.8°); the A350's flaps
+  are slotted (adaptive dropped hinge flaps) where the strips model a plain
+  flap, so its rig's flap travel is an effective 43° for the real 35°, and
+  its CONF 1+F stalls some 5 kt faster than estimated (142 kt at MTOW
+  against 137).

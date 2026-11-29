@@ -366,6 +366,8 @@ pub fn cruise_for(spec: &crate::aircraft::Spec, dep: (f64, f64), arr: (f64, f64)
         "sr71" => 75_000.0,
         "concorde" => 58_000.0,
         "g650" => 45_000.0,
+        // (A350-900: 43,100 ft, TCDS; docs/a350-airframe.md)
+        "a350" => 43_000.0,
         "b747" => 37_000.0,
         "f22" | "f4" | "fa18" => 40_000.0,
         _ if spec.is_jet() => 37_000.0,

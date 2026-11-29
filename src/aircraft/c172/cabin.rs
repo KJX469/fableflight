@@ -944,7 +944,11 @@ pub const MOUSE_ACTIONS: &[&str] = &["prop_up", "prop_down", "cowl_open", "cowl_
     // (an airliner's or business jet's autoflight panel: the G650's Guidance Panel)
     "ap_vs", "ap_vs_up", "ap_vs_down", "ap_at", "ap_spd_up", "ap_spd_down",
     // (a twin jet's L and R fuel control and battery switches: the G650's)
-    "fuel_control_l", "fuel_control_r", "battery_l", "battery_r"];
+    "fuel_control_l", "fuel_control_r", "battery_l", "battery_r",
+    // (the A350's ENG MASTER 1/2 levers, BAT 1/2 pushbuttons and ENG MODE selector: the same pairs and the starter)
+    "eng_master_1", "eng_master_2", "bat_1", "bat_2", "eng_mode",
+    // (the A350's EFIS range selector)
+    "nd_range_up", "nd_range_down"];
 
 pub fn action_label(id: &str) -> &str {
     crate::i18n::try_tr(&format!("action.{id}")).unwrap_or(id)

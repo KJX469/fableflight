@@ -558,11 +558,21 @@ impl Game {
             row(ui, t!("settings.volume"), "", |ui| {
                 ui.add_enabled(self.sound_on, egui::Slider::new(&mut self.volume, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
             });
+            row(ui, t!("settings.effects_volume"), t!("settings.effects_volume_hint"), |ui| {
+                ui.add_enabled(self.sound_on, egui::Slider::new(&mut self.effects_volume, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+            });
+            row(ui, t!("settings.music_volume"), t!("settings.music_volume_hint"), |ui| {
+                ui.add_enabled(self.sound_on, egui::Slider::new(&mut self.music_volume, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+            });
         });
         // the controllers heard on the radio, with the voice pack downloaded on request (atc/install.rs).
         card(ui, t!("settings.atc"), |ui| {
             row(ui, t!("settings.atc_voices"), t!("settings.atc_voices_hint"), |ui| {
                 menu::switch(ui, &mut self.atc_voices);
+            });
+            // the controllers call the flight through on their own (atc/controller.rs).
+            row(ui, t!("settings.atc_auto"), t!("settings.atc_auto_hint"), |ui| {
+                menu::switch(ui, &mut self.atc.auto);
             });
             // a bluetooth headset drops to call quality while its own mic is open: another mic keeps it in music mode.
             row_help(ui, t!("settings.atc_microphone"), t!("settings.atc_microphone_hint"), |ui| {

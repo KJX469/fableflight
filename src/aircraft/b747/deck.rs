@@ -139,6 +139,25 @@ pub const STRINGS: &[&str] = &[
     "FIRE EXT SHOT 2", "LDG GEAR IND", "LDG GEAR CTRL 2", "OUTBD BRAKE", "CTRL", "APU CTRL 2", "APU PWR 2", "R GCU PWR", "ATC 2", "NAV RCVR 2",
     "VHF COMM 2", "L SSPC CH 2", "R SSPC CH 2", "BATT BUS CONT", "TRU CTRL 2", "COPILOT ACP", "OBSERVER ACP", "FLT INSTRUMENTS", "FLT CTRL/LDG",
     "ENG SYS/FUEL", "COM/NAV",
+    // The A350's flight deck and displays (a350/deck.rs, deck350.wgsl).
+    "1/2", "100", "1000", "160", "2 LIFE VESTS", "320", "640", "80", "A/BRK", "A/THR", "A350", "AC ESS FEED", "ADIRS", "AGENT", "AIR", "AIR DATA",
+    "ALL", "ANN LT", "ANTI SKID", "AP2", "APU BLEED", "ARC", "ATC MSG", "AVAIL", "AVNCS", "BAT 1", "BAT 2", "BAT EMER 1", "BAT EMER 2", "BOTH 1",
+    "BOTH 2", "BRAKE", "BRAKING", "BRK FAN", "BULK", "C/B", "CAB", "CABIN ALT MODE", "CABIN ALT TRGT", "CABIN PRESS", "CALLS", "CAPT OIS",
+    "CARGO AIR COND", "CARGO SMOKE", "CAUT", "CHECK", "CHRONO", "CKPT", "CKPT DOOR", "CKPT EQPT POWER", "CKPT LT", "CL", "COMMERCIAL", "COND",
+    "CONSOLE LT", "CREW SUPPLY", "CSTR", "CTR TK L", "CTR TK R", "CVR", "CVR TEST", "DC ESS FEED", "DISPLAY CYCLE", "DITCHING", "DOOR", "EFB",
+    "ELEC AC", "ELEC DC", "ELEC PUMPS", "EMER DES", "EMER EXIT LT", "ENG 1", "ENG 1   ENG 2", "ENG 1 BLEED", "ENG 1 X FEED", "ENG 2", "ENG 2 BLEED",
+    "ENG 2 X FEED", "ERASE", "ESCAPE ROPE", "EXT 1", "EXT 2", "F/CTL", "F/O OIS", "FD", "FD2", "FLOW", "FLX MCT", "FOOT VENT", "FULL TO ADJUST",
+    "GALLEY", "GEN 1", "GEN 2", "GREEN", "HDG V/S", "HF1", "HF2", "HORN SHUT OFF", "HOT AIR", "IFE", "IGN START", "INT LT", "IR 1", "IR 2", "IR 3",
+    "JETTISON", "L TK MAIN", "L TK STBY", "L/G", "L/G GRVTY EXTN", "LAND", "LAT VENT", "LAVATORY", "LIMIT SPD", "LOUDSPEAKER", "LS", "MAILBOX",
+    "MAINTENANCE", "MAP LT", "MASTER SW", "MECH", "METRIC", "MFD", "MORE", "NDB", "NO MOBILE", "NOSE DN", "NOSE UP", "OIS", "ON CENTER",
+    "OVHD INTEG LT", "PACK 1", "PACK 2", "PARK BRK", "PAX SYS", "PEDALS", "PEDALS LT", "PRESS", "PRIM 1", "PRIM 2", "PRIM 3", "PRIORITY", "PTT",
+    "PULL QNH", "R TK MAIN", "R TK STBY", "RAIN RPLNT", "RCDR", "RCDR GND CTL", "RUD TRIM", "RWY COND", "RWY TURN OFF", "SEC 1",
+    "SEC 2", "SEC 3", "SIDESTICK", "SIGNS", "SPD MACH", "STS", "SUPPLY", "SURV", "T.O CONFIG", "TCAS", "TEL", "TOGA", "TRK FPA", "TRUE MAG", "VHF1",
+    "VHF2", "VHF3", "VIEW OPPOSITE", "VOR 1", "VOR 2", "VORD", "VV", "WARN", "WHEEL", "X BLEED", "XFR", "XWB", "YELLOW", "ZOOM", "121.500",
+    "121.700", "TURN", "1FD2", "ACTIVE", "AIRPORT INFO", "ALT*", "CLEAR INFO", "ENG 1+2 FAIL", "FMS 1", "FMS 2", "FOB", "FUEL LO LEVEL", "G/S", "IAS", "KG",
+    "LDG LT", "POSITION", "POS MONITOR", "QNH", "RETURN", "SEC INDEX", "SPEED BRK", "STALL", "THR CLB", "UTC", "-----",
+    "SRS", "RWY", "LAND3", "SINGLE", "1+F", "%", "°C", "CRUISE", "N3", "KG/H", "PSI", "F.USED", "DELTA P", "FT", "BRAKES", "ISA",
+    "GW", "GWCG", "ELEV",
     // The C-130H's flight deck (c130/deck.rs) and its dials (plane.wgsl `gauge`, ids 40 and up).
     "50", "100", "AILERON TRIM", "BOOST PUMP", "CONDITION", "CROSSFEED", "DUMP", "ELEV TAB", "ENGAGE", "EXIT", "EXTEND",
     "FIRE EMERGENCY", "FLASH OVHT", "GTC", "LANDING LIGHTS", "LIGHT", "LOCK RELEASE", "MOTOR", "NACELLE OVHT", "NOSE DOWN",
@@ -164,7 +183,7 @@ pub fn glyph(c: char) -> u32 {
         '.' => 14,
         ' ' => 15,
         _ => {
-            const REST: &str = "ABCDFGHIJKLMOPQRTUVXYZ/-+:°<>()[]*'#";
+            const REST: &str = "ABCDFGHIJKLMOPQRTUVXYZ/-+:°<>()[]*'#%";
             REST.chars().position(|x| x == c).map(|i| 16 + i as u32).unwrap_or(15)
         }
     }
@@ -185,7 +204,13 @@ pub fn strings_wgsl() -> String {
     // Names for the ones the displays print (the first of any repeats).
     let mut seen = std::collections::HashSet::new();
     for (k, s) in STRINGS.iter().enumerate().skip(1) {
-        let name: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        // ('%' and '°' spelt out: "%" and "°C" would clash with "/" and "_C")
+        let name: String = s.chars().map(|c| match c {
+            '%' => "PCT".to_string(),
+            '°' => "DEG".to_string(),
+            c if c.is_ascii_alphanumeric() => c.to_string(),
+            _ => "_".to_string(),
+        }).collect();
         if seen.insert(name.clone()) {
             out += &format!("const S_{name}: u32 = {k}u;\n");
         }
@@ -2291,7 +2316,7 @@ mod tests {
     #[test]
     fn plane_shader_validates() {
         use naga::back::msl;
-        let src = format!("{}\n{}\n{}\n{}\n{}\n{}", include_str!("../../shaders/common.wgsl"), include_str!("../../shaders/plane.wgsl"), strings_wgsl(), include_str!("../../shaders/deck747.wgsl"), include_str!("../../shaders/pit18.wgsl"), include_str!("../../shaders/deck650.wgsl"));
+        let src = format!("{}\n{}\n{}\n{}\n{}\n{}\n{}", include_str!("../../shaders/common.wgsl"), include_str!("../../shaders/plane.wgsl"), strings_wgsl(), include_str!("../../shaders/deck747.wgsl"), include_str!("../../shaders/pit18.wgsl"), include_str!("../../shaders/deck650.wgsl"), include_str!("../../shaders/deck350.wgsl"));
         // the generic shader, and each kind's specialised one (render.rs `specialise`).
         let mut all = vec![("plane (generic)".to_string(), src.clone())];
         all.extend((0..11).map(|k| (format!("plane #{k}"), crate::render::specialise(&src, k))));

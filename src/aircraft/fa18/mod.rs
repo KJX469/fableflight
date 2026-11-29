@@ -137,7 +137,8 @@ pub(crate) fn load(gz: &[u8], what: &str) -> HashMap<String, Obj> {
     flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).unwrap_or_else(|_| panic!("{what} model"));
     let mut r = Reader { b: &raw, at: 0 };
     assert_eq!(r.take(4), b"FFAC", "{what} model: not a model file");
-    assert_eq!(r.u32(), 1, "{what} model: unknown version");
+    let version = r.u32();
+    assert!(matches!(version, 1 | 2), "{what} model: unknown version {version}");
     let n = r.u32();
     let mut out = HashMap::new();
     for _ in 0..n {
@@ -152,7 +153,8 @@ pub(crate) fn load(gz: &[u8], what: &str) -> HashMap<String, Obj> {
             for x in f.iter_mut() {
                 *x = r.f32();
             }
-            mesh.v.push(PartVertex { pos: [f[0], f[1], f[2]], nrm: [f[3], f[4], f[5]], col: [f[6], f[7], f[8], 1.0], uv: [0.0, 0.0], mat: [f[9], f[10], f[11], f[12]] });
+            let uv = if version == 2 { [r.f32(), r.f32()] } else { [0.0; 2] };
+            mesh.v.push(PartVertex { pos: [f[0], f[1], f[2]], nrm: [f[3], f[4], f[5]], col: [f[6], f[7], f[8], 1.0], uv, mat: [f[9], f[10], f[11], f[12]] });
         }
         let ni = r.u32() as usize;
         mesh.i = (0..ni).map(|_| r.u32()).collect();
@@ -505,7 +507,7 @@ pub static SPEC: Spec = Spec {
     steer_fade: 15.0,
     // Two F404-GE-402s: 79.2 kN each in afterburner (Space); the dry figure is a
     // little under the book 48.9 kN so it does not supercruise down low.
-    engine: Engine::Fan(Fan { n: 2, thrust: 44_000.0, idle: 0.62, idle_n2: 0.7, idle_thrust: 0.06, n1_rpm: 13_200.0, spool: [4.0, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.8, bpr: 0.34, theta_break: 1.08, p_max: 0.0, ab_theta: 0.0, tsfc: [0.81, 1.74], nozzle_z: 8.0, mounts: &MOUNTS, prop: None }),
+    engine: Engine::Fan(Fan { n: 2, thrust: 44_000.0, idle: 0.62, idle_n2: 0.7, idle_thrust: 0.06, n1_rpm: 13_200.0, spool: [4.0, 2.5], reverse: 0.0, reverser_time: 1.0, boost: 1.8, bpr: 0.34, theta_break: 1.08, p_max: 0.0, ab_theta: 0.0, ram: 0.0, tsfc: [0.81, 1.74], nozzle_z: 8.0, mounts: &MOUNTS, prop: None }),
     handling: Handling {
         q_ref: 8_000.0,
         a_max: 3.5,

@@ -146,6 +146,7 @@ pub fn units(spec: &crate::aircraft::Spec) -> Vec<unit::Unit> {
                 theta_break: fe.theta_break,
                 p_max: fe.p_max,
                 ab_theta: fe.ab_theta,
+                ram: fe.ram,
                 tsfc: fe.tsfc[0] * jet::LB_LBF_H,
                 tsfc_wet: fe.tsfc[1] * jet::LB_LBF_H,
                 idle: [fe.idle, fe.idle_n2],

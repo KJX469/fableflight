@@ -13,7 +13,7 @@
 //! the aircraft flies on (as best it can) with what is left.
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{aero};
-use crate::aircraft::{Engine, Part, Spec, MAX_GEAR};
+use crate::aircraft::{Engine, Law, Part, Spec, MAX_GEAR};
 use crate::airframe::{Anim, Drive, Input, Piece, Role, G_ENGINE, G_FUSE, G_LWING, G_RWING, G_TAIL};
 use crate::crash::Rng;
 use crate::damage::{self, Damage, Sel, ShedReq, Tear};
@@ -144,6 +144,43 @@ impl FuelSelector {
     }
 }
 
+/// What an Airbus normal law (`Spec::law`, `Plane::airbus_law`) remembers
+/// from one step to the next.
+#[derive(Clone, Copy, Debug)]
+pub struct LawState {
+    /// how far into its flight mode it is: 0 on the ground and in the
+    /// flare, 1 flying (it blends over some seconds after lift-off)
+    pub f: f64,
+    /// the flight path and the bank it holds (rad; NaN: take the present
+    /// ones), and the load it has had to add to hold that path (g)
+    gamma: f64,
+    phi: f64,
+    gamma_i: f64,
+    /// the angle of attack last step, and how fast it grows (rad/s)
+    alpha: f64,
+    alpha_rate: f64,
+    /// how far past VMO/MMO it was last step (m/s), and how fast that grows (m/s²)
+    over: f64,
+    over_rate: f64,
+    /// high-speed protection engaged
+    pub hsp: bool,
+    /// angle-of-attack protection engaged
+    pub alpha_prot: bool,
+    /// in the flare (from 50 ft down to land, until it climbs back through 50 ft)
+    pub flare: bool,
+    /// CONF 1+F: the flaps out on the lever's slats-only notch (`AutoFlap`)
+    pub one_f: bool,
+    /// the strips' zero-lift angle of attack (rad) as configured now, found
+    /// with their stall (`Plane::find_strip_stall`)
+    a_zero: f64,
+}
+
+impl Default for LawState {
+    fn default() -> Self {
+        LawState { f: 1.0, gamma: f64::NAN, phi: f64::NAN, gamma_i: 0.0, alpha: 0.0, alpha_rate: 0.0, over: 0.0, over_rate: 0.0, hsp: false, alpha_prot: false, flare: false, one_f: false, a_zero: -0.05 }
+    }
+}
+
 pub struct Plane {
     /// what it is
     pub spec: &'static Spec,
@@ -195,6 +232,9 @@ pub struct Plane {
     pub parking_brake: bool,
     pub toe_brake: [f64; 2],
     pub landing_lights: bool,
+    /// the captain's EFIS range selector's detent (the A350's ND:
+    /// 0 ZOOM, 1 10 NM, 2 20, 3 40, 4 80, 5 160, 6 320, 7 640)
+    pub nd_range: u8,
     /// ice on the airframe, the air it builds in, and the heat against it (icing.rs)
     pub ice: crate::icing::Ice,
     pub ice_env: crate::icing::Env,
@@ -270,6 +310,8 @@ pub struct Plane {
     pub prop_rate: f64,
     /// the angle of attack the auto-trim is holding (drives the trim wheel)
     pub trim: f64,
+    /// an Airbus normal law's memory (see `Spec::law`; unused by other types)
+    pub law: LawState,
     /// with a surface-element rig (aero.rs): the airframe it flies on, the
     /// model's memory, the elevator trim (-1 full nose down .. 1 full nose up),
     /// and whether the auto-trim assist winds it while the pilot flies
@@ -435,6 +477,7 @@ impl Plane {
             parking_brake: false,
             toe_brake: [0.0; 2],
             landing_lights: true,
+            nd_range: 2,
             ice: Default::default(),
             ice_env: Default::default(),
             pitot_heat: false,
@@ -482,6 +525,7 @@ impl Plane {
             wheel_spin: [0.0; MAX_GEAR],
             prop_rate: 0.0,
             trim: 0.0,
+            law: LawState::default(),
             tree_hits: Vec::new(),
             brushes: 0.0,
             dmg: Damage::new(spec),
@@ -597,6 +641,7 @@ impl Plane {
         p.engines_out();
         (p.last_thrust, p.eng_force, p.eng_moment) = (0.0, DVec3::ZERO, DVec3::ZERO);
         p.trim = 0.08;
+        p.law.f = 0.0;
         if p.airframe.is_some() {
             // Trim set for the climb-out, as the checklist has it: at take-off
             // power, whose thrust line (under the wing, say) pitches it too.
@@ -769,13 +814,51 @@ impl Plane {
             if stall_at(mid) >= 0.5 { hi = mid } else { lo = mid }
         }
         self.strip_stall = Some([key[0], key[1], key[2], 0.5 * (lo + hi)]);
+        if self.spec.law().is_some() {
+            // (and for an Airbus's angle-of-attack protection, where the
+            // whole airframe's lift, the tail's share and all, is nil)
+            let lift_at = |a: f64| {
+                let mut i = *inp;
+                let vh = DVec3::new(0.0, -a.sin(), -a.cos());
+                i.vb = vh * v;
+                (i.omega, i.elevator, i.aileron, i.rudder, i.spoilers) = (DVec3::ZERO, 0.0, 0.0, 0.0, 0.0);
+                let mut st = aero::State::default();
+                af.forces(&i, &mut st, 10.0).force.dot(DVec3::X.cross(vh).normalize())
+            };
+            let (l0, l1) = (lift_at(0.0), lift_at(0.1));
+            if (l1 - l0).abs() > 1.0 {
+                self.law.a_zero = (-0.1 * l0 / (l1 - l0)).clamp(-0.4, 0.1);
+            }
+        }
     }
     pub fn flap_deg(&self) -> f64 {
         self.flaps * self.spec.flaps.last().copied().unwrap_or(0.0)
     }
-    /// The flap lever's notch, as the pilot calls it (degrees).
+    /// The flap lever's notch, as the pilot calls it (degrees; an Airbus's
+    /// CONF 1+F: the flaps it has put out).
     pub fn flap_notch_deg(&self) -> f64 {
+        if self.law.one_f {
+            if let Some(af) = self.spec.law().and_then(|l| l.auto_flap.as_ref()) {
+                return af.flaps * self.spec.flaps.last().copied().unwrap_or(0.0);
+            }
+        }
         self.spec.flaps.get(self.flap_set as usize).copied().unwrap_or(0.0)
+    }
+    /// Where the flaps are running to (fraction of full travel): the lever's
+    /// notch, or an Airbus's CONF 1+F (`AutoFlap`).
+    pub fn flap_target(&self) -> f64 {
+        match self.spec.law().and_then(|l| l.auto_flap.as_ref()) {
+            Some(af) if self.law.one_f && self.flap_set == af.notch => af.flaps,
+            _ => self.spec.flap_frac(self.flap_set),
+        }
+    }
+    /// An Airbus's flap configuration as its crew calls it ("0", "1",
+    /// "1+F", "2", "3", "FULL"), for a type with CONF 1+F (`AutoFlap`).
+    #[allow(dead_code)] // (for the cockpit's displays)
+    pub fn airbus_conf(&self) -> Option<&'static str> {
+        let af = self.spec.law()?.auto_flap.as_ref()?;
+        let n = self.flap_set;
+        Some(if n == 0 { "0" } else if n == af.notch && self.law.one_f { "1+F" } else if n >= self.spec.max_notch() { "FULL" } else { ["0", "1", "2", "3", "3"][(n as usize).min(4)] })
     }
     fn brake_pressure(&self, c: &Controls, side: f64) -> f64 {
         if c.brake || self.parking_brake { 1.0 } else if side < 0.0 { c.brake_left.clamp(0.0, 1.0) } else { c.brake_right.clamp(0.0, 1.0) }
@@ -814,6 +897,15 @@ impl Plane {
     /// The highest speed (indicated) the flaps may be out at as they are now.
     pub fn vfe(&self) -> f64 {
         let s = self.spec;
+        if let Some(af) = s.law().and_then(|l| l.auto_flap.as_ref()) {
+            // CONF 1 (slats alone) has its own; CONF 1+F the auto flap's.
+            if self.flaps < 0.01 && self.slats > 0.01 {
+                return s.vfe.get(af.notch as usize).copied().unwrap_or(1e9);
+            }
+            if self.flaps > 0.01 && self.flaps <= af.flaps + 0.01 {
+                return af.vfe;
+            }
+        }
         let k = (0..s.flaps.len()).find(|&k| s.flap_frac(k as u8) >= self.flaps - 0.01).unwrap_or(s.flaps.len() - 1);
         s.vfe.get(k).copied().unwrap_or(1e9)
     }
@@ -851,6 +943,7 @@ impl Plane {
     pub fn configure(&mut self, notch: u8, gear_down: bool, descent: f64) {
         self.flap_set = notch.min(self.spec.max_notch());
         self.flaps = self.spec.flap_frac(self.flap_set);
+        (self.law.gamma, self.law.phi) = (f64::NAN, f64::NAN);
         self.slats = if self.spec.slats_at > 0 && self.flap_set >= self.spec.slats_at { 1.0 } else { 0.0 };
         self.gear_down = gear_down || self.spec.fixed_gear();
         self.gear = if self.gear_down { 1.0 } else { 0.0 };
@@ -874,6 +967,105 @@ impl Plane {
         self.throttle = self.throttle_for(v, h, self.flaps, self.gear, descent);
         self.charge = self.throttle;
         self.settle_engine(v, h);
+    }
+
+    /// An Airbus's normal law (`Spec::law`), this step, as the command the
+    /// flight control system (`fcs`) flies the surfaces to: the load factor,
+    /// the angle of attack not to pass, and the roll rate (rad/s, right
+    /// positive). Above the runway the side-stick asks for load (let go: the
+    /// flight path held, and the bank up to `bank_hold`) and roll rate,
+    /// inside the protections; just off the ground it blends in from the
+    /// plain load and roll-rate law (`n_plain`, the stick's roll rate).
+    /// `agl`: the wheels' height (m).
+    fn airbus_law(&mut self, law: &Law, dt: f64, n_plain: f64, agl: f64) -> (f64, f64, f64) {
+        let s = self.spec;
+        let upw = self.pos.normalize();
+        let air = self.airspeed();
+        let v = air.length().max(1.0);
+        let gamma = (air.dot(upw) / v).clamp(-1.0, 1.0).asin();
+        let theta = self.forward().dot(upw).clamp(-1.0, 1.0).asin();
+        let phi = (-self.right().dot(upw)).atan2(self.up().dot(upw));
+        let vs = self.vel.dot(upw);
+        // Its modes: the flight law blended in over 5 s once off the ground
+        // (on the wheels the surfaces follow the stick: `fcs`), and the flare
+        // from 50 ft down (to land), where the stick asks for angle of attack
+        // (the rig's `Fcs::flare_alpha`, standing in for the real flare law's
+        // pitch attitude) and the stabiliser stays where it is.
+        if self.gear_down && agl < 15.24 && vs < -0.5 && self.law.f > 0.5 {
+            self.law.flare = true;
+        } else if agl > 15.24 {
+            self.law.flare = false;
+        }
+        self.law.f = (self.law.f + dt / 5.0).min(1.0);
+        let sx = self.stick.x;
+        // Angle-of-attack protection: α-prot and α-max carry the weight at
+        // `v_prot` and `v_max` times the 1 g stall speed (the lift taken as
+        // linear from its zero, the strips' stall angle as its top). Let go
+        // past α-prot and it holds α-prot; full back stick, α-max; never more.
+        let stall_a = self.stall_alpha();
+        let a_zero = self.law.a_zero;
+        let span = (stall_a - a_zero).max(0.05);
+        let a_prot = stall_a - (1.0 - 1.0 / (law.v_prot * law.v_prot)) * span;
+        let a_max = stall_a - (1.0 - 1.0 / (law.v_max * law.v_max)) * span;
+        // (held off ahead of the angle as it grows, so as not to overshoot)
+        let alpha = self.alpha;
+        let ar = ((alpha - self.law.alpha) / dt.max(1e-4)).clamp(-1.0, 1.0);
+        self.law.alpha_rate += (ar - self.law.alpha_rate) * (dt * 4.0).min(1.0);
+        self.law.alpha = alpha;
+        let a_lim = a_prot + (a_max - a_prot) * sx.max(0.0) - 0.5 * self.law.alpha_rate.max(0.0);
+        self.law.alpha_prot = alpha > a_prot - 0.01;
+        // High-speed protection: past VMO/MMO by `hsp[0]` it pitches the
+        // nose up, more the faster it goes (and the quicker it gets faster),
+        // and the stick's nose-down authority fades out by `hsp[1]`; it lets
+        // go once back under VMO/MMO.
+        let over = self.overspeed();
+        let raw = ((over - self.law.over) / dt.max(1e-4)).clamp(-20.0, 20.0);
+        self.law.over_rate += (raw - self.law.over_rate) * dt.min(1.0);
+        self.law.over = over;
+        // (where the speed is going, a few seconds on)
+        let ahead = over + 4.0 * self.law.over_rate.max(0.0);
+        if ahead > law.hsp[0] {
+            self.law.hsp = true;
+        } else if over < 0.0 {
+            self.law.hsp = false;
+        }
+        let hs = if self.law.hsp { ((ahead - law.hsp[0]) / (law.hsp[1] - law.hsp[0])).clamp(0.0, 1.0) } else { 0.0 };
+        let dn_hsp = if self.law.hsp { law.hsp_g * ahead.max(0.0) } else { 0.0 };
+        // Pitch: a load demand. Let go, it holds the flight path, pulling
+        // for the bank up to `bank_hold`; the stick asks for more or less.
+        let flaps_out = self.flaps > 0.01 || self.slats > 0.01;
+        let (g_lo, g_hi) = if flaps_out { (law.g_min[1], law.g_flaps) } else { (law.g_min[0], s.fbw_g) };
+        let n_need = gamma.cos() / phi.abs().min(law.bank_hold).cos();
+        let dn_pilot = if sx >= 0.0 { sx * (g_hi - 1.0) } else { -sx * (g_lo - 1.0) * (1.0 - hs) };
+        if !self.law.gamma.is_finite() || self.law.f <= 0.0 {
+            (self.law.gamma, self.law.gamma_i) = (gamma, 0.0);
+        }
+        self.law.gamma = (self.law.gamma + 9.81 * (dn_pilot + dn_hsp) / v * dt).clamp(gamma - 0.03, gamma + 0.03);
+        let err = (self.law.gamma - gamma) * v / 9.81;
+        self.law.gamma_i = (self.law.gamma_i + err * 0.15 * dt).clamp(-0.3, 0.3);
+        let hold = (err * 0.5 + self.law.gamma_i).clamp(-0.4, 0.4);
+        // (the pitch attitude limits, and the load limits)
+        let limit = |n: f64| n.min(theta.cos() + 3.0 * (law.pitch_max[0] - theta)).max(theta.cos() - 3.0 * (theta + law.pitch_max[1])).clamp(g_lo, g_hi);
+        let n_law = limit(n_need + hold + dn_pilot + dn_hsp);
+        let n_cmd = n_plain.clamp(g_lo, g_hi) + (n_law - n_plain.clamp(g_lo, g_hi)) * self.law.f;
+        // Roll: a rate demand. Let go, it holds the bank up to `bank_hold`
+        // (none with a protection engaged), and rolls back to it from past
+        // there; never past `bank_max`.
+        let prot = self.law.hsp || self.law.alpha_prot;
+        let (keep, lim) = if prot { (0.0, law.bank_max[1]) } else { (law.bank_hold, law.bank_max[0]) };
+        let plain = self.stick.z * law.roll_rate;
+        let mut p_cmd = plain;
+        if phi.abs() > keep {
+            p_cmd -= (phi - keep * phi.signum()) * 0.25;
+        }
+        p_cmd = p_cmd.min((lim - phi) * 1.5).max((-lim - phi) * 1.5);
+        // (the bank it is asked for, held against the yaw and the roll the airframe adds)
+        if !self.law.phi.is_finite() || self.law.f <= 0.0 {
+            self.law.phi = phi;
+        }
+        self.law.phi = (self.law.phi + p_cmd * dt).clamp(phi - 0.05, phi + 0.05);
+        p_cmd += (self.law.phi - phi) * 0.6;
+        (n_cmd, a_lim, plain + (p_cmd - plain) * self.law.f)
     }
 
     /// Whether switch `k` (0 L, 1 R) of a pair on a shared state is on: `w` 0
@@ -930,6 +1122,7 @@ impl Plane {
             Input::Mach => self.mach() as f32,
             Input::Canopy => self.canopy as f32,
             Input::Speedbrake => self.speedbrake as f32,
+            Input::NdRange => self.nd_range as f32,
         }
     }
 
@@ -1443,6 +1636,10 @@ impl Plane {
     pub fn thrust(&self, throttle: f64, v: f64, h: f64) -> f64 {
         self.thrust_with(throttle, false, v, h)
     }
+    /// What the engines are giving now, along the body axis (N).
+    pub fn engine_thrust(&self) -> f64 {
+        -self.eng_force.z
+    }
     /// The same, with the afterburners lit or not.
     pub fn thrust_with(&self, throttle: f64, burner: bool, v: f64, h: f64) -> f64 {
         let mut lv = self.levers(burner, false);
@@ -1532,7 +1729,11 @@ impl Plane {
     pub fn stall_ias_at(&self, flaps: f64) -> f64 {
         let s = self.spec;
         let notch = (0..s.flaps.len() as u8).find(|&k| s.flap_frac(k) >= flaps - 0.01).unwrap_or(0);
-        let slats = if s.slats_at > 0 && notch >= s.slats_at { 1.0 } else { 0.0 };
+        let mut slats = if s.slats_at > 0 && notch >= s.slats_at { 1.0 } else { 0.0 };
+        if s.law().is_some() && (flaps - self.flaps).abs() < 0.02 {
+            // (an Airbus's CONF 1: slats out, the flaps in, as they are now)
+            slats = self.slats;
+        }
         let alpha = s.stall_alpha - s.stall_flap * flaps + s.stall_slat * slats;
         let cl_max = (s.cl0 + s.flap_cl * flaps + s.cl_a * alpha).max(0.1);
         (2.0 * self.mass() * 9.81 / (RHO0 * s.wing_area * cl_max)).sqrt()
@@ -1729,9 +1930,11 @@ impl Plane {
         let moment = out.moment;
         // The auto-trim assist: while the pilot flies the stick it winds the
         // trim to where the aircraft holds 1 g at this speed hands off, as the
-        // other aircraft's auto-trim does.
+        // other aircraft's auto-trim does. (Any stick held past a fiftieth of
+        // its travel: a wider dead band leaves the pilot holding that much
+        // off trim, which at Mach 2 is 45 kt of speed.)
         let el = (dm.elevator[0] * dm.stab[0] + dm.elevator[1] * dm.stab[1]) as f64 * 0.5;
-        if self.auto_trim && !af.rig.fcs.g_law && el > 0.05 && self.stick.x.abs() > 0.06 && v > 15.0 {
+        if self.auto_trim && !af.rig.fcs.g_law && el > 0.05 && self.stick.x.abs() > 0.02 && v > 15.0 {
             let level = self.up().dot(self.pos.normalize()).max(0.0);
             let (want, _) = self.trim_for(&af, v, (rho, sound_speed(h)), level);
             self.pitch_trim += (want - self.pitch_trim) * (dt * 0.5).min(1.0);
@@ -1762,7 +1965,13 @@ impl Plane {
         if f.gear_q > 0.0 && q > f.gear_q {
             let k = f.gear_q / q;
             (want.y, want.z) = (want.y * k, want.z * k);
-            want.x *= 1.0 - f.gear_pitch * (1.0 - k);
+            want.x *= (1.0 - f.gear_pitch * (1.0 - k)).max(0.2);
+        }
+        if f.pusher > 0.0 {
+            // (A quarter of a second's lead on the pitch rate, so that it
+            // catches a quick pull before the angle has overshot.)
+            let over = self.alpha + 0.25 * om.x - f.pusher;
+            want.x -= (over * 8.0).clamp(0.0, 2.0);
         }
         want.x += (-f.damp[0] * d_om.x).clamp(-lim, lim);
         let beta = if v > 1.0 { (inp.vb.x / v).clamp(-1.0, 1.0).asin() } else { 0.0 };
@@ -1772,6 +1981,10 @@ impl Plane {
         if !fbw {
             self.fcs_i = 0.0;
             self.fcs_jac = None;
+            if self.on_ground {
+                // (An Airbus's normal law starts afresh off the runway.)
+                (self.law.f, self.law.flare, self.law.alpha_prot, self.law.hsp) = (0.0, false, false, false);
+            }
             // (Below its speed, on the ground: trimmed to where it is.)
             self.fcs_vref = v;
             // A g law hands the pitch back gently: the elevator it was
@@ -1785,6 +1998,13 @@ impl Plane {
         let upw = self.pos.normalize();
         let level = self.up().dot(upw);
         let mg = self.mass() * 9.81;
+        let plain_n = |sx: f64| if sx >= 0.0 { level + sx * (spec.fbw_g - level) } else { level + sx * (level + 0.4 * spec.fbw_g) };
+        // An Airbus's normal law (`Spec::law`) decides the load, the angle of
+        // attack not to pass and the roll rate; the inversion below flies them.
+        let law_cmd = match spec.law() {
+            Some(law) if f.g_law => Some(self.airbus_law(law, dt, plain_n(self.stick.x), height - self.wheel_height())),
+            _ => None,
+        };
         // The moment (and the lift) at a setting of the surfaces, the flow as it
         // is now; `settled`, once the flow over them has had time to follow
         // (a surface pushed past its stall shows that it does less there).
@@ -1797,10 +2017,15 @@ impl Plane {
         let now = at(self.surf, false);
         let mut wdot = DVec3::ZERO;
         let mut active = [false; 3];
+        let law_roll = law_cmd.map(|c| c.2);
         if f.g_law {
             // Pitch: the stick asks for load factor, 1 g (wings level) with it let go.
             let sx = self.stick.x;
-            let mut n_cmd = if sx >= 0.0 { level + sx * (spec.fbw_g - level) } else { level + sx * (level + 0.4 * spec.fbw_g) };
+            let mut n_cmd = plain_n(sx);
+            let mut alpha_max = f.alpha_max;
+            if let Some((n, a, _)) = law_cmd {
+                (n_cmd, alpha_max) = (n, a);
+            }
             if f.speed_hold > 0.0 {
                 // C*U: slower than trimmed, a little less g, so the nose
                 // drops and the speed comes back. The auto-trim assist
@@ -1811,12 +2036,16 @@ impl Plane {
                 n_cmd += (f.speed_hold * (v - self.fcs_vref) / self.fcs_vref.max(1.0)).clamp(-0.5, 0.5);
             }
             let n = now.force.y / mg;
-            self.fcs_i = (self.fcs_i + (n_cmd - n) * dt).clamp(-1.0, 1.0);
+            // (an Airbus's law winds its integrator in only as it takes over)
+            let wind = if law_cmd.is_some() { self.law.f } else { 1.0 };
+            self.fcs_i = (self.fcs_i + (n_cmd - n) * dt * wind).clamp(-1.0, 1.0);
             let mut q_cmd = 9.81 / v * ((n_cmd - level) + 1.5 * (n_cmd - n) + 1.0 * self.fcs_i);
             if f.flare_alpha > 0.0 {
                 // The flare mode: from 50 ft down to 30 it hands over to an
                 // angle-of-attack command, from where it was at 50 ft.
-                let k = if self.gear > 0.5 { 1.0 - smooth(9.0, 15.24, height) } else { 0.0 };
+                // (an Airbus's only once its law is in the flare: coming down, not climbing away)
+                let flaring = law_cmd.is_none() || self.law.flare;
+                let k = if self.gear > 0.5 && flaring { 1.0 - smooth(9.0, 15.24, height) } else { 0.0 };
                 if k <= 0.0 {
                     self.fcs_flare = self.alpha;
                 }
@@ -1824,11 +2053,14 @@ impl Plane {
                 q_cmd += (flare - q_cmd) * k;
             }
             // The angle-of-attack limiter: no more pull than holds it there.
-            q_cmd = q_cmd.min(3.0 * (f.alpha_max - self.alpha)).max(3.0 * (-0.5 * f.alpha_max - self.alpha));
+            q_cmd = q_cmd.min(3.0 * (alpha_max - self.alpha)).max(3.0 * (-0.5 * f.alpha_max - self.alpha));
             wdot.x = 5.0 * (q_cmd - om.x);
             active[0] = true;
         }
-        if f.roll_rate > 0.0 {
+        if let Some(p_cmd) = law_roll {
+            wdot.z = 4.0 * (-p_cmd - om.z);
+            active[2] = true;
+        } else if f.roll_rate > 0.0 {
             // Roll: the stick asks for a roll rate (right stick, right roll: ω.z negative).
             wdot.z = 4.0 * (-self.stick.z * f.roll_rate - om.z);
             active[2] = true;
@@ -1909,12 +2141,30 @@ impl Plane {
                 self.surf[k] + need[k] / c0
             };
         }
+        if law_cmd.is_some() {
+            // An Airbus's normal law takes the pitch and the roll over from the
+            // stick (the surfaces as it sets them, on the ground) over some
+            // seconds after lift-off.
+            for k in [0, 2] {
+                target[k] = want[k] + (target[k] - want[k]) * self.law.f;
+            }
+        }
         // Actuators: a full sweep in about a third of a second.
         let rate = 3.0 * dt;
         let step = (target.clamp(DVec3::splat(-1.0), DVec3::splat(1.0)) - self.surf).clamp(DVec3::splat(-rate), DVec3::splat(rate));
         self.surf += step;
         if f.g_law {
             self.fcs_hold = self.surf.x - self.stick.x;
+        }
+        if law_cmd.is_some() && !self.law.flare && !self.law.alpha_prot && !self.law.hsp {
+            // An Airbus's normal law trims the stabiliser itself, about half a
+            // degree a second, to take the elevator's load off it; it stops in
+            // the flare and in the protections (and on the ground, where the
+            // fly-by-wire is not flying it). (The rate an estimate.)
+            let rig = af.rig;
+            let range = if self.pitch_trim > 0.0 { rig.trim[1] } else { rig.trim[0] };
+            let rate = 0.0087 / range.max(0.01);
+            self.pitch_trim = (self.pitch_trim + (self.surf.x * 20.0).clamp(-1.0, 1.0) * rate * dt).clamp(-1.0, 1.0);
         }
     }
 
@@ -2042,7 +2292,11 @@ impl Plane {
             self.alpha = self.trim;
             (self.pitch_trim, self.trim) = self.trim_for(&af, v, air, 1.0);
             let rig = af.rig;
-            if rig.fcs.g_law {
+            if rig.fcs.g_law && self.spec.law().is_some() {
+                // An Airbus's trims its stabiliser itself (`fcs`): set there.
+                self.surf.x = 0.0;
+                self.fcs_vref = v;
+            } else if rig.fcs.g_law {
                 // A g command flight control system has no trim of its own: it
                 // holds the surface there itself (1 g, hands off), from the start.
                 let r = self.pitch_trim * if self.pitch_trim > 0.0 { rig.trim[1] } else { rig.trim[0] };
@@ -2298,7 +2552,7 @@ impl Plane {
         // Flaps run on an electric motor (or hydraulics), the gear on a pump;
         // the squat switch keeps the gear down while there is weight on the wheels.
         let actuator_power = !spec.electric_actuators || self.sys.powered();
-        let flap_target = spec.flap_frac(self.flap_set);
+        let flap_target = self.flap_target();
         if actuator_power {
             self.flaps += (flap_target - self.flaps).clamp(-spec.flap_rate * dt, spec.flap_rate * dt);
         }
@@ -2631,6 +2885,8 @@ impl Plane {
             Engine::Rocket(_) => true,
         };
         let cranking = !self.running && (c.starter || self.auto_start > 0.0 || self.starter_on);
+        // (The A350's generators carry its buses with the batteries off: systems::Electrics::gen_bus.)
+        self.sys.elec.gen_bus = spec.id == 12;
         self.sys.update(dt, charging, cranking, true);
 
         // a pushback tug holds the speed it is set to, backwards (body +z is aft).
@@ -3144,15 +3400,23 @@ impl Plane {
                 self.dmg.fatigue = -1.5;
             }
         }
-        let _ = eas_k;
         let vc = cas_from(v, h);
         let excess = self.excess(vc, mach);
-        let over = (excess - (spec.flutter_v - spec.vne)).max(0.0) as f32;
+        // (Flutter goes with the dynamic pressure, the equivalent airspeed:
+        // indicated reads high of that fast and high up, by a sixth at Mach
+        // 2 and 45,000 ft, and a limit set in indicated would tear a
+        // Blackbird's surfaces off on its own climb schedule.)
+        let over = (self.excess(v * eas_k, mach) - (spec.flutter_v - spec.vne)).max(0.0) as f32;
         self.dmg.flutter = (self.dmg.flutter + (over * 0.035 - 0.25) * dt as f32).max(0.0);
         self.dmg.vibe += smooth(5.0, 30.0, excess) as f32 * 0.6;
         if self.dmg.flutter > 1.0 {
             self.flutter_loss();
             self.dmg.flutter = 0.35;
+        }
+        // An Airbus's CONF 1+F: out on the ground (or coming back from the
+        // next notch, slow), in again once fast.
+        if let Some(af) = spec.law().and_then(|l| l.auto_flap.as_ref()) {
+            self.law.one_f = self.flap_set == af.notch && (self.on_ground || (vc < af.retract && (self.law.one_f || self.flaps > 0.01)));
         }
         let vfe = self.vfe();
         if self.flaps > 0.25 * spec.flap_frac(1) && vc > vfe {
@@ -5289,6 +5553,34 @@ mod tests {
     }
 
     #[test]
+    fn a350_generators_keep_the_flight_deck_powered() {
+        // The batteries switched off in flight (the master's key, or BAT 1
+        // and 2): the A350's generators still carry its buses, so its
+        // displays stay lit; a light aircraft's master off is everything off.
+        let w = flat_world();
+        let dt = 1.0 / 120.0;
+        let run = |p: &mut Plane| {
+            for _ in 0..240 {
+                p.step(dt, &Controls { throttle: 0.6, ..Default::default() }, &w);
+            }
+        };
+        for (spec, stays) in [(&crate::aircraft::a350::SPEC, true), (C172, false)] {
+            let mut p = Plane::spawn(spec, 0.6, -2.1, 3000.0, 0.0, if spec.id == 12 { 130.0 } else { 50.0 });
+            run(&mut p);
+            assert!(p.running && p.sys.powered(), "{}", spec.id);
+            p.sys.elec.master = false;
+            run(&mut p);
+            assert!(p.running, "{}", spec.id);
+            assert_eq!(p.sys.powered(), stays, "{}", spec.id);
+        }
+        // The A350 with its engines stopped and the batteries off: dark.
+        let mut p = Plane::spawn(&crate::aircraft::a350::SPEC, 0.6, -2.1, 3000.0, 0.0, 130.0);
+        p.cold_and_dark();
+        run(&mut p);
+        assert!(!p.sys.powered());
+    }
+
+    #[test]
     fn electrics_and_failures() {
         let w = flat_world();
         let dt = 1.0 / 180.0;
@@ -6127,7 +6419,7 @@ mod tests {
     #[test]
     fn a_747_settles_on_its_gear() {
         let w = flat_world();
-        for (spec, wind) in [(C172, 0.0), (B747, 0.0), (DR400, 0.0), (C172, 6.0), (B747, 6.0), (DR400, 6.0), (G650, 0.0), (G650, 6.0)] {
+        for (spec, wind) in [(C172, 0.0), (B747, 0.0), (DR400, 0.0), (C172, 6.0), (B747, 6.0), (DR400, 6.0), (G650, 0.0), (G650, 6.0), (A350, 0.0), (A350, 6.0)] {
             let mut p = Plane::spawn_ground(spec, 37.6, -122.37, 0.0, 0.5, 0.0);
             // A tailwind, parked: no airflow worth the name over the wing.
             p.wind = p.forward() * wind;
@@ -6398,6 +6690,376 @@ mod tests {
         // (2,680 ft, 817 m, from 50 ft at MLW, sea level, ISA)
         assert!(p.vel.length() < 1.0 && roll < 1_000.0 && air + roll < 1_300.0, "{} {air} {roll}", p.vel.length());
         assert!(p.notes.is_empty() && p.dmg.gear.iter().all(|g| *g), "{:?}", p.notes);
+    }
+
+    // ---------------------------------------------------------------- the Airbus A350-900
+    // Targets and their sources are in aircraft/a350/mod.rs ("The flight model")
+    // and docs/a350-airframe.md.
+
+    const A350: &Spec = &crate::aircraft::a350::SPEC;
+    /// A350-941 WV000 weights (kg): maximum take-off and landing weight (Airbus AC).
+    const A350_MTOW: f64 = 268_000.0;
+    const A350_MLW: f64 = 205_000.0;
+
+    /// The fuel that makes an A350 (with its usual payload) weigh `kg`.
+    fn a350_fuel_for(kg: f64) -> f64 {
+        let fuel = kg - A350.mass + 0.5 * A350.fuel_kg;
+        assert!(fuel >= 0.0 && fuel <= A350.fuel_kg, "{kg} kg needs {fuel} kg of fuel");
+        fuel
+    }
+
+    /// Its 1 g stall (m/s, sea level) at `kg` with the flaps at `flaps` (fraction of full travel) and the slats in or out.
+    fn a350_vs(kg: f64, flaps: f64, slats: f64) -> f64 {
+        let s = A350;
+        let cl = s.cl0 + s.flap_cl * flaps + s.cl_a * (s.stall_alpha - s.stall_flap * flaps + s.stall_slat * slats);
+        (2.0 * kg * 9.81 / (RHO0 * s.wing_area * cl)).sqrt()
+    }
+    /// CONF 1+F's flaps.
+    fn a350_one_f() -> f64 {
+        crate::aircraft::a350::LAW.auto_flap.as_ref().unwrap().flaps
+    }
+    fn pitch_deg(p: &Plane) -> f64 {
+        p.forward().dot(p.pos.normalize()).asin().to_degrees()
+    }
+    fn bank_deg(p: &Plane) -> f64 {
+        let u = p.pos.normalize();
+        (-p.right().dot(u)).atan2(p.up().dot(u)).to_degrees()
+    }
+
+    #[test]
+    fn performance_is_an_a350() {
+        let w = empty_world();
+        let s = A350;
+        // Cruise at FL370, Mach 0.85, at 220 t.
+        let h = 11_278.0;
+        let v = 0.85 * sound_speed(h);
+        let mut p = Plane::spawn(s, 0.6, -2.1, h, 0.0, v);
+        println!("cruise trim: alpha {:.1} deg, throttle {:.2}, N1 {:.0}%", p.trim.to_degrees(), p.throttle, p.n1 * 100.0);
+        // (some 2-2.5 degrees nose up; N1 in the mid to high 80s: estimates)
+        assert!(p.trim.to_degrees() > 1.0 && p.trim.to_degrees() < 3.5 && p.n1 > 0.80 && p.n1 < 0.92, "{} {}", p.trim.to_degrees(), p.n1);
+        let thr = p.throttle;
+        let (va, vs) = fly(&mut p, &w, 120.0, thr, hold_alt(h));
+        let burn = p.fuel_flow;
+        let ld = p.mass() * 9.81 / p.drag_level(va, h, 0.0, 0.0);
+        println!("cruise at {:.0} t: M {:.3}, {:.0} kt true, {:.0} kt indicated, vs {vs:.1} m/s, alpha {:.1}, N1 {:.0}%, {:.0} kg/h, L/D {ld:.1}; all its fuel at that rate: {:.0} nmi", p.mass() / 1000.0, va / sound_speed(h), va * KT, p.ias() * KT, p.alpha.to_degrees(), p.n1 * 100.0, burn * 3600.0, s.fuel_kg / burn * va / 1852.0);
+        assert!((va / sound_speed(h) - 0.85).abs() < 0.02 && p.notes.is_empty(), "{} {:?}", va / sound_speed(h), p.notes);
+        // (5.7-6.5 t/h, both engines: a secondary source's 5.7 t/h average, the
+        // Trent XWB's 0.478 lb/lbf/h cruise TSFC times this drag, a Breguet
+        // estimate of 6.4 t/h at 230 t; a lift-to-drag ratio of about 19)
+        assert!(burn * 3600.0 > 5_300.0 && burn * 3600.0 < 6_500.0, "{}", burn * 3600.0);
+        assert!(ld > 17.5 && ld < 21.0, "{ld}");
+
+        // Flat out at FL370: up to MMO and a little past, where the
+        // high-speed protection pitches it up; never far past it.
+        let mut p = Plane::spawn(s, 0.6, -2.1, h, 0.0, v);
+        let mut top: f64 = 0.0;
+        let dt = 1.0 / 120.0;
+        let mut hold = hold_alt(h);
+        for _ in 0..(300.0 / dt) as usize {
+            let roll_err = -p.right().dot(p.pos.normalize());
+            let c = Controls { throttle: 1.0, pitch: hold(&p).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none());
+            top = top.max(p.mach());
+        }
+        println!("flat out at FL370: M {top:.3} at most (thrust meets drag at M {:.3}); {:.0} m; notes {:?}", top_mach(s, h, false, 0.5), geo::pos_to_lla(p.pos).2, p.notes);
+        // (MMO 0.89; the protection holds it under about MMO + 0.04)
+        assert!(top > 0.88 && top < 0.93 && p.notes.is_empty(), "{top} {:?}", p.notes);
+
+        // Flat out down low, the nose held down: the protection holds it under VMO + 16 kt.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 1500.0, 0.0, 250.0 / KT);
+        let mut top: f64 = 0.0;
+        for _ in 0..(180.0 / dt) as usize {
+            let (_, _, hh) = geo::pos_to_lla(p.pos);
+            let roll_err = -p.right().dot(p.pos.normalize());
+            let c = Controls { throttle: 1.0, pitch: ((1500.0 - hh) * 0.002 - p.vel.dot(p.pos.normalize()) * 0.02).clamp(-1.0, 1.0), roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none());
+            top = top.max(p.ias() * KT);
+        }
+        println!("flat out at 1,500 m, holding it down: {top:.0} kt at most, at {:.0} m after 180 s, notes {:?}", geo::pos_to_lla(p.pos).2, p.notes);
+        // (VMO 340 KCAS; under VMO + 16 kt, and nothing flutters off)
+        assert!(top < 356.0 && p.notes.is_empty(), "{top} {:?}", p.notes);
+
+        // How high it goes: the climb left at full thrust, Mach 0.85 (m/s).
+        let climb = |kg: f64, alt: f64| {
+            let mut p = Plane::spawn(s, 0.6, -2.1, alt, 0.0, 200.0);
+            p.fuel = a350_fuel_for(kg);
+            let v = 0.85 * sound_speed(alt);
+            (p.thrust(1.0, v, alt) - p.drag_level(v, alt, 0.0, 0.0)) * v / (kg * 9.81)
+        };
+        let (c350, c431_full, c431_light) = (climb(A350_MTOW, 10_668.0) * 196.85, climb(A350_MTOW, 13_137.0) * 196.85, climb(180_000.0, 13_137.0) * 196.85);
+        println!("climb left at M0.85: {c350:.0} fpm at FL350 at MTOW, {:.0} fpm at FL390 at 230 t, {:.0} fpm at FL410 at 200 t, {c431_full:.0} fpm at FL431 at MTOW, {c431_light:.0} at FL431 at 180 t", climb(230_000.0, 11_887.0) * 196.85, climb(200_000.0, 12_497.0) * 196.85);
+        // (its 43,100 ft maximum altitude (TCDS) within reach light, not heavy)
+        assert!(c350 > 0.0 && c431_full < 300.0 && c431_light > 300.0, "{c350} {c431_full} {c431_light}");
+
+        // Stall speeds, CONF 0, 1, 1+F, 2, 3, FULL.
+        let f = |n: u8| s.flap_frac(n);
+        println!("1 g stall at 207 t: clean {:.0}, 1 {:.0}, 1+F {:.0}, 2 {:.0}, 3 {:.0}, FULL {:.0} kt; VLS FULL {:.0} kt, Vapp {:.0}", a350_vs(207e3, 0.0, 0.0) * KT, a350_vs(207e3, 0.0, 1.0) * KT, a350_vs(207e3, a350_one_f(), 1.0) * KT, a350_vs(207e3, f(2), 1.0) * KT, a350_vs(207e3, f(3), 1.0) * KT, a350_vs(207e3, 1.0, 1.0) * KT, 1.23 * a350_vs(207e3, 1.0, 1.0) * KT, 1.23 * a350_vs(207e3, 1.0, 1.0) * KT + 5.0);
+        println!("at MTOW: 1+F stall {:.0} kt, V2 {:.0} kt; clean at 220 t {:.0} kt", a350_vs(A350_MTOW, a350_one_f(), 1.0) * KT, 1.13 * a350_vs(A350_MTOW, a350_one_f(), 1.0) * KT, a350_vs(220e3, 0.0, 0.0) * KT);
+        // (Vapp 140 kt at 207 t, CONF FULL (the AC) = VLS + 5, VLS = 1.23 VS1g:
+        // VS1g FULL about 110 kt; clean about 140 kt; 1+F about 137 kt at MTOW
+        // (docs/a350-airframe.md 4: derived estimates))
+        let (vapp, clean, one_f) = (1.23 * a350_vs(207e3, 1.0, 1.0) * KT + 5.0, a350_vs(207e3, 0.0, 0.0) * KT, a350_vs(A350_MTOW, a350_one_f(), 1.0) * KT);
+        assert!((vapp - 140.0).abs() < 4.0 && (clean - 140.0).abs() < 5.0 && (one_f - 137.0).abs() < 5.0, "{vapp} {clean} {one_f}");
+        let order = [a350_vs(207e3, 0.0, 0.0), a350_vs(207e3, 0.0, 1.0), a350_vs(207e3, a350_one_f(), 1.0), a350_vs(207e3, f(2), 1.0), a350_vs(207e3, f(3), 1.0), a350_vs(207e3, 1.0, 1.0)];
+        assert!(order.windows(2).all(|w| w[1] < w[0]), "{order:?}");
+
+        // Static thrust; the ICAO fuel flows (two engines).
+        let t0 = Plane::spawn(s, 0.6, -2.1, 300.0, 0.0, 120.0).thrust(1.0, 0.0, 0.0);
+        println!("static thrust {:.1} kN = {:.3} of MTOW; fuel flows {:?} kg/s", t0 / 1000.0, t0 / (A350_MTOW * 9.81), s.fuel_flow);
+        // (2 x 374.5 kN, EASA TCDS E.111; idle 2 x 0.291 kg/s, ICAO)
+        assert!((t0 - 749_000.0).abs() < 1_000.0 && (s.fuel_flow[0] - 0.582).abs() < 0.01);
+
+        // Go-around thrust: from flight idle to 90% of full thrust.
+        let (h, v) = (300.0, 72.0);
+        let mut p = Plane::spawn(s, 0.6, -2.1, h, 0.0, v);
+        p.throttle = 0.0;
+        p.settle_engine(v, h);
+        let mut t = 0.0;
+        while p.engine_thrust() < 0.9 * p.thrust(1.0, p.airspeed().length(), h) && t < 20.0 {
+            assert!(p.step(dt, &Controls { throttle_set: Some(1.0), ..Default::default() }, &w).is_none());
+            t += dt;
+        }
+        println!("idle to 90% thrust: {t:.1} s");
+        // (CS 25.119: go-around thrust within 8 s of the levers moving)
+        assert!(t > 4.0 && t < 8.0, "{t}");
+
+        // Full stick at 250 kt: the roll rate the law asks for.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 1500.0, 0.0, 250.0 / KT * (RHO0 / density(1500.0)).sqrt());
+        let mut best: f64 = 0.0;
+        for _ in 0..(3.0 / dt) as usize {
+            assert!(p.step(dt, &Controls { roll: 1.0, ..Default::default() }, &w).is_none());
+            best = best.max(p.omega.z.abs());
+        }
+        println!("roll rate at 250 kt: {:.1} deg/s", best.to_degrees());
+        // (the normal law asks for 15 deg/s at full stick)
+        assert!(best.to_degrees() > 13.0 && best.to_degrees() < 18.0, "{}", best.to_degrees());
+    }
+
+    #[test]
+    fn an_a350_takes_off_and_climbs() {
+        let w = flat_world();
+        let s = A350;
+        // At its maximum take-off weight, CONF 1+F (lever 1 on the ground), TOGA.
+        let mut p = Plane::spawn_ground(s, 37.6, -122.37, 0.0, 0.5, 0.0);
+        p.hold = false;
+        p.t = 2.0;
+        p.fuel = a350_fuel_for(A350_MTOW);
+        p.flap_set = 1;
+        p.flaps = a350_one_f();
+        p.slats = 1.0;
+        p.law.one_f = true;
+        let v2 = 1.13 * a350_vs(A350_MTOW, a350_one_f(), 1.0) * KT;
+        let vr = v2 - 6.0;
+        let dt = 1.0 / 120.0;
+        let (mut lifted, mut t) = (None, 0.0);
+        let (mut at35, mut gear_up) = (None, false);
+        let start = p.pos;
+        let (mut want, mut last, mut most): (f64, f64, f64) = (0.0, 0.0, 0.0);
+        let (mut want_climb, mut last_ias) = (12.0f64, 0.0f64);
+        let (mut fl350, mut one_f_off) = (None, None);
+        while t < 3000.0 && fl350.is_none() {
+            let pitch_deg = pitch_deg(&p);
+            let rate = (pitch_deg - last) / dt;
+            last = pitch_deg;
+            let (_, _, hh) = geo::pos_to_lla(p.pos);
+            let ias = p.ias() * KT;
+            if p.on_ground {
+                most = most.max(pitch_deg);
+            }
+            // Rotate at VR, 3 degrees a second, to 9 until the tail is
+            // clear, then on to 15; once climbing away, fly the speed: V2 + 10
+            // to 1,500 ft, 250 kt below 10,000 ft, then 300 kt to Mach 0.85.
+            if lifted.is_some() && hh > 460.0 {
+                let target = if hh < 3048.0 { 250.0 } else if p.mach() < 0.85 { 300.0 } else { ias * 0.85 / p.mach() };
+                let accel = (ias - last_ias) / dt;
+                want_climb = (want_climb + ((ias - target) * 0.04 + accel * 0.6) * dt).clamp(1.0, 18.0);
+                want = want_climb;
+            } else if ias > vr {
+                want = (want.max(pitch_deg + 2.0) + 3.0 * dt).min(if hh > p.wheel_height() + 2.0 { 15.0 } else { 9.0 });
+                want_climb = want;
+            }
+            last_ias = ias;
+            // CONF 1 by itself at 210 kt; then clean at 230.
+            if ias > 230.0 && lifted.is_some() {
+                p.flap_set = 0;
+            }
+            if one_f_off.is_none() && lifted.is_some() && !p.law.one_f {
+                one_f_off = Some(ias);
+            }
+            let pitch = if ias > vr { ((want - pitch_deg) * 0.25 - rate * 0.08).clamp(-1.0, 1.0) } else { 0.0 };
+            let roll_err = -p.right().dot(p.pos.normalize());
+            let c = Controls { throttle: 1.0, pitch, roll: (-roll_err * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
+            if lifted.is_none() && !p.on_ground && t > 5.0 {
+                lifted = Some(((p.pos - start).length(), p.ias() * KT, t));
+            }
+            if lifted.is_some() && !gear_up && p.vel.dot(p.pos.normalize()) > 2.0 && hh > 10.0 {
+                p.toggle_gear();
+                gear_up = true;
+            }
+            if at35.is_none() && hh > 10.67 + p.wheel_height() {
+                at35 = Some(((p.pos - start).length(), p.ias() * KT));
+            }
+            if hh > 10_668.0 {
+                fl350 = Some(t);
+            }
+            t += dt;
+        }
+        let (dist, vlo, tlo) = lifted.expect("it never left the ground");
+        let (d35, v35) = at35.unwrap();
+        println!("take-off at {:.0} t, CONF 1+F: VR {vr:.0}, V2 {v2:.0} kt; off after {dist:.0} m and {tlo:.0} s at {vlo:.0} kt, at most {most:.1} deg nose up on the runway; 35 ft after {d35:.0} m at {v35:.0} kt (x 1.15: {:.0} m); CONF 1+F retracted at {:?} kt", A350_MTOW / 1000.0, d35 * 1.15, one_f_off);
+        // (take-off field length about 2,500 m at 268 t, ISA, sea level, the AC's
+        // chart: no less than 1.15 times the distance to 35 ft with both engines)
+        assert!(d35 * 1.15 > 1_900.0 && d35 * 1.15 < 2_600.0, "{d35}");
+        // (lifting off past VR, at 35 ft past V2; the tail cone meets the runway at about 9.7 degrees)
+        assert!(vlo > vr && vlo < vr + 18.0 && v35 > v2 && most < 9.5, "{vlo} {v35} {most}");
+        // (CONF 1+F's flaps come in by themselves at 210 kt)
+        assert!(one_f_off.is_some_and(|v| (v - 210.0).abs() < 3.0), "{one_f_off:?}");
+        let up = fl350.expect("it never reached FL350");
+        println!("FL350 after {:.1} min, burning {:.0} kg on the way; M {:.2}, {:.0} kg/h, notes {:?}", up / 60.0, a350_fuel_for(A350_MTOW) - p.fuel, p.mach(), p.fuel_flow * 3600.0, p.notes);
+        // (about 20-25 min to FL350 heavy: an estimate)
+        assert!(up > 15.0 * 60.0 && up < 30.0 * 60.0, "{}", up / 60.0);
+        assert!(p.notes.is_empty() && p.dmg.gear.iter().all(|g| *g), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn an_a350_approaches_and_lands() {
+        let w = flat_world();
+        let s = A350;
+        let vls = 1.23 * a350_vs(A350_MLW, 1.0, 1.0);
+        // On a 3 degree glide at its maximum landing weight, gear down, CONF FULL, Vapp = VLS + 5 kt; the stick let go.
+        let v = vls + 5.0 / KT;
+        let mut p = Plane::spawn(s, 0.6, -2.1, 600.0, 0.0, v);
+        p.fuel = a350_fuel_for(A350_MLW);
+        let sink = v * 3f64.to_radians().sin();
+        p.configure(4, true, sink);
+        let thr = p.throttle;
+        let (va, vs) = fly(&mut p, &w, 60.0, thr, |_| 0.0);
+        let ld = p.mass() * 9.81 / p.drag_level(va, 600.0, p.flaps, 1.0);
+        println!("approach at {:.1} t: {:.0} kt (VLS {:.0}), {:.0} fpm, alpha {:.1} deg, pitch {:.1} deg, N1 {:.0}%, lift over drag {ld:.1}, notes {:?}", p.mass() / 1000.0, va * KT, vls * KT, vs * 196.85, p.alpha.to_degrees(), pitch_deg(&p), p.n1 * 100.0, p.notes);
+        // (the law holds the glide with the stick let go; about 2-3 degrees nose up, N1 about 50%)
+        assert!((va - v).abs() < 3.0 && (vs + sink).abs() < 1.0, "{va} {vs}");
+        assert!(p.alpha.to_degrees() > 4.0 && p.alpha.to_degrees() < 8.0 && pitch_deg(&p) > 1.0 && pitch_deg(&p) < 4.5 && !p.stalled && p.notes.is_empty());
+        assert!(p.n1 > 0.42 && p.n1 < 0.65 && ld > 7.0 && ld < 9.5, "{} {ld}", p.n1);
+
+        // Over the threshold at 50 ft and Vapp, then down: spoilers, brakes and reversers.
+        let mut p = Plane::spawn(s, 37.6, -122.37, 15.24 + 5.25, 0.5, v);
+        p.t = 2.0;
+        p.fuel = a350_fuel_for(A350_MLW);
+        p.configure(4, true, v * 3f64.to_radians().sin());
+        let dt = 1.0 / 120.0;
+        let start = p.pos;
+        let (mut t, mut down, mut vn): (f64, _, f64) = (0.0, None, 0.0);
+        while t < 80.0 {
+            let touched = down.is_some();
+            let (_, _, hh) = geo::pos_to_lla(p.pos);
+            let agl = hh - p.wheel_height();
+            // the flare from 30 ft, the power off
+            let vs_now = p.vel.dot(p.pos.normalize());
+            let pitch = if touched { -0.1 } else if agl < 12.0 { ((-(0.5 + agl * 0.25) - vs_now) * 0.3).clamp(-0.3, 0.6) } else { 0.0 };
+            let c = Controls { throttle: if agl < 6.0 || touched { -1.0 } else { 0.0 }, brake: touched, reverse: touched, pitch, ..Default::default() };
+            if down.is_none() {
+                vn = p.vel.dot(p.pos.normalize());
+            }
+            assert!(p.step(dt, &c, &w).is_none(), "{:?}", p.notes);
+            if down.is_none() && p.on_ground {
+                down = Some(p.pos);
+            }
+            t += dt;
+        }
+        let down = down.expect("it never touched down");
+        let (air, roll) = ((down - start).length(), (p.pos - down).length());
+        println!("landing at {:.1} t from 50 ft at {:.0} kt: {air:.0} m to touch down at {:.0} fpm, {roll:.0} m on the runway; {:.1} m/s after 80 s, spoilers {:.2}, reversers {:.2}, notes {:?}", p.mass() / 1000.0, v * KT, vn * 196.85, p.vel.length(), p.spoilers, p.reverser, p.notes);
+        // (required landing field length about 1,970 m at 205 t, dry, the AC's
+        // chart: a factored figure, the distance from 50 ft about 0.6 of it,
+        // some 1,190 m; touching down under the 10 ft/s design sink rate, CS 25.473)
+        assert!(p.vel.length() < 1.0 && air + roll > 800.0 && air + roll < 1_400.0 && vn > -3.05, "{} {air} {roll} {vn}", p.vel.length());
+        assert!(p.notes.is_empty() && p.dmg.gear.iter().all(|g| *g), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn an_a350_is_protected() {
+        let w = empty_world();
+        let s = A350;
+        let dt = 1.0 / 120.0;
+        let level = |p: &Plane| (-(-p.right().dot(p.pos.normalize())) * 3.0 + p.omega.z * 0.5).clamp(-1.0, 1.0);
+        // Power off, full back stick, CONF FULL and clean: it slows to α-max and stays there, unstalled.
+        for notch in [0u8, 4] {
+            let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 180.0 / KT * (RHO0 / density(3000.0)).sqrt());
+            p.configure(notch, notch > 0, 0.0);
+            let (mut worst, mut slowest, mut stalled): (f64, f64, bool) = (-1.0, 1e9, false);
+            for _ in 0..(90.0 / dt) as usize {
+                let c = Controls { throttle: -1.0, pitch: 1.0, roll: level(&p), ..Default::default() };
+                assert!(p.step(dt, &c, &w).is_none());
+                worst = worst.max(p.alpha - p.stall_alpha());
+                slowest = slowest.min(p.ias());
+                stalled |= p.stalled;
+            }
+            println!("CONF {notch}, full back stick, power off: alpha at most {:.1} deg from the stall's, slowest {:.0} kt (1 g stall {:.0} kt), stalled {stalled}", worst.to_degrees(), slowest * KT, p.stall_ias_at(p.flaps) * KT);
+            // (it cannot be stalled in normal law; zooming at full back stick
+            // the angle runs a little past α-max before the law catches it)
+            assert!(!stalled && worst < 0.035 && p.notes.is_empty(), "{worst}");
+        }
+        // Full forward stick and TOGA from 300 kt at 3,000 m.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 300.0 / KT * (RHO0 / density(3000.0)).sqrt());
+        let mut top: f64 = 0.0;
+        for _ in 0..(120.0 / dt) as usize {
+            let c = Controls { throttle: 1.0, pitch: -1.0, roll: level(&p), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none());
+            top = top.max(p.ias() * KT);
+        }
+        println!("full forward stick, TOGA: {top:.0} kt at most, pitch {:.1} deg, notes {:?}", pitch_deg(&p), p.notes);
+        assert!(top < 356.0 && p.notes.is_empty(), "{top}");
+        // Full roll stick: the bank stops at 67 degrees; let go, it comes back to 33.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 250.0 / KT * (RHO0 / density(3000.0)).sqrt());
+        let mut most: f64 = 0.0;
+        let mut hold = hold_alt(3000.0);
+        for _ in 0..(15.0 / dt) as usize {
+            let c = Controls { roll: 1.0, pitch: (hold(&p) * 4.0).clamp(-1.0, 1.0), throttle_set: Some(0.9), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none());
+            most = most.max(bank_deg(&p));
+        }
+        let held = bank_deg(&p);
+        for _ in 0..(30.0 / dt) as usize {
+            let c = Controls { pitch: (hold(&p) * 4.0).clamp(-1.0, 1.0), throttle_set: Some(0.9), ..Default::default() };
+            assert!(p.step(dt, &c, &w).is_none());
+        }
+        println!("full roll stick: {most:.1} deg at most, {held:.1} held; let go: {:.1} deg after 30 s", bank_deg(&p));
+        assert!(most < 68.0 && held > 64.0 && (bank_deg(&p) - 33.0).abs() < 2.0, "{most} {held}");
+        // Let go at 20 degrees of bank: it holds the bank and the height.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 250.0 / KT * (RHO0 / density(3000.0)).sqrt());
+        while bank_deg(&p) < 20.0 {
+            assert!(p.step(dt, &Controls { roll: 0.5, ..Default::default() }, &w).is_none());
+        }
+        let h0 = geo::pos_to_lla(p.pos).2;
+        for _ in 0..(30.0 / dt) as usize {
+            assert!(p.step(dt, &Controls::default(), &w).is_none());
+        }
+        println!("let go at 20 deg of bank: {:.1} deg and {:+.0} m after 30 s", bank_deg(&p), geo::pos_to_lla(p.pos).2 - h0);
+        assert!((bank_deg(&p) - 20.0).abs() < 3.0 && (geo::pos_to_lla(p.pos).2 - h0).abs() < 30.0);
+        // Throttle back to idle with the stick let go: the path is held, the speed falls away.
+        let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 250.0 / KT * (RHO0 / density(3000.0)).sqrt());
+        let h0 = geo::pos_to_lla(p.pos).2;
+        let v0 = p.ias();
+        for _ in 0..(30.0 / dt) as usize {
+            assert!(p.step(dt, &Controls { throttle_set: Some(0.0), roll: level(&p), ..Default::default() }, &w).is_none());
+        }
+        println!("idle, stick let go: {:+.0} m and {:+.0} kt after 30 s", geo::pos_to_lla(p.pos).2 - h0, (p.ias() - v0) * KT);
+        assert!((geo::pos_to_lla(p.pos).2 - h0).abs() < 30.0 && (p.ias() - v0) * KT < -10.0);
+        // CONF 1+F: lever 1 on the ground puts the flaps out too; in flight from 0 it is slats only.
+        let flat = flat_world();
+        let mut g = Plane::spawn_ground(s, 37.6, -122.37, 0.0, 0.5, 0.0);
+        (g.hold, g.t, g.flap_set) = (false, 2.0, 1);
+        for _ in 0..60 {
+            assert!(g.step(dt, &Controls::default(), &flat).is_none());
+        }
+        assert!(g.law.one_f && g.flap_target() > 0.0 && g.airbus_conf() == Some("1+F"));
+        let mut p = Plane::spawn(s, 0.6, -2.1, 3000.0, 0.0, 230.0 / KT);
+        p.flap_set = 1;
+        for _ in 0..(10.0 / dt) as usize {
+            assert!(p.step(dt, &Controls::default(), &w).is_none());
+        }
+        assert!(!p.law.one_f && p.flap_target() == 0.0 && p.airbus_conf() == Some("1") && p.slats > 0.99 && (p.vfe() * KT - 255.0).abs() < 1.0, "{}", p.vfe() * KT);
     }
 
     #[test]

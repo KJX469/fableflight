@@ -303,6 +303,17 @@ fn handling_of_a_747_on_approach() {
 }
 
 #[test]
+fn handling_of_an_a350() {
+    let h = 11_278.0;
+    check("A350 at M0.85, FL370", &crate::aircraft::a350::SPEC, h, 0.85 * sound_speed(h), "MIL-F-8785C Level 1, class III (the strips' airframe, its yaw damping on)");
+}
+
+#[test]
+fn handling_of_an_a350_on_approach() {
+    check_in("A350 on approach, 140 kt, CONF FULL, gear down, 600 m", &crate::aircraft::a350::SPEC, 600.0, 72.0, Some(4), "MIL-F-8785C Level 1, class III, power approach");
+}
+
+#[test]
 fn handling_of_a_g650() {
     check("G650 at M0.85, FL410", &crate::aircraft::g650::SPEC, 12_500.0, 0.85 * sound_speed(12_500.0), "MIL-F-8785C Level 1 (its yaw damper on)");
 }
@@ -496,15 +507,16 @@ fn every_aircraft_is_statically_stable_and_damped() {
     // The signs a flyable airframe needs at a typical flight point, from
     // the strip model's own force and moment differences: pitch and weather-
     // cock stability, dihedral effect, and damping in pitch, roll and yaw.
-    use crate::aircraft::{b747, bonanza, c130, c172, concorde, dr400, f22, f4, fa18, g650, sr71};
+    use crate::aircraft::{a350, b747, bonanza, c130, c172, concorde, dr400, f22, f4, fa18, g650, sr71};
     let h = 10668.0;
-    let points: [(&'static Spec, f64, f64); 11] = [
+    let points: [(&'static Spec, f64, f64); 12] = [
         (&c172::SPEC, 1500.0, 55.0),
         (&bonanza::SPEC, 1800.0, 77.0),
         (&c130::SPEC, 6100.0, 144.0),
         (&dr400::SPEC, 1500.0, 60.0),
         (&b747::SPEC, h, 0.84 * sound_speed(h)),
         (&g650::SPEC, 12_500.0, 0.85 * sound_speed(12_500.0)),
+        (&a350::SPEC, 11_278.0, 0.85 * sound_speed(11_278.0)),
         (&f4::SPEC, h, 0.9 * sound_speed(h)),
         (&fa18::SPEC, h, 0.85 * sound_speed(h)),
         (&f22::SPEC, h, 0.9 * sound_speed(h)),

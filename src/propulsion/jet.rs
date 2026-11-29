@@ -19,7 +19,9 @@
 //!   is flat-rated up to a hot day and then falls, and an engine designed for
 //!   Mach 2 keeps its thrust to Mach 2. A fighter's engine also holds its
 //!   burner pressure under a limit (`p_max`), and its afterburner can keep
-//!   going past the core's temperature limit (`ab_theta`).
+//!   going past the core's temperature limit (`ab_theta`). A turbo-ramjet's
+//!   afterburner burns the air its inlet bleeds round the core, which wins
+//!   back the plain turbojet's loss with Mach (`ram`).
 //! - **Fuel.** Thrust specific fuel consumption rises with flight Mach and
 //!   falls with the air's temperature (the same source's √θ fits), so cruise
 //!   burns about what the real engines burn per pound of thrust, not their
@@ -47,6 +49,8 @@ pub struct JetData {
     pub p_max: f64,
     /// how far past `theta_break` the afterburner keeps its thrust
     pub ab_theta: f64,
+    /// how much of the wet lapse's √M loss the afterburner wins back from the ram (0..1)
+    pub ram: f64,
     /// static sea-level specific fuel consumption, dry at full power and
     /// with the afterburner (kg/N s)
     pub tsfc: f64,
@@ -130,7 +134,7 @@ pub struct Jet {
 /// The installed thrust lapse α (thrust over static sea-level maximum dry
 /// thrust) for bypass ratio `bpr`, dry or with the afterburner, and the
 /// ratio of afterburning to dry thrust the engine's family has statically.
-fn lapse_family(bpr: f64, wet: bool, th0: f64, d0: f64, m: f64, tr: f64, sigma: f64) -> f64 {
+fn lapse_family(bpr: f64, wet: bool, th0: f64, d0: f64, m: f64, tr: f64, sigma: f64, ram: f64) -> f64 {
     let over = (th0 - tr).max(0.0);
     let sm = m.max(0.0).sqrt();
     // High bypass (no afterburner: wet is dry): Howe's fit to real turbofans
@@ -148,7 +152,7 @@ fn lapse_family(bpr: f64, wet: bool, th0: f64, d0: f64, m: f64, tr: f64, sigma: 
     let lo = if wet { d0 * (1.0 - 3.5 * over / th0) } else { d0 * (1.0 - 3.8 * over / th0) };
     // turbojet: dry normalised by its static 0.8 (and its static 1 - 0.1·0)
     let tj = if wet {
-        d0 * (1.0 - 0.3 * (th0 - 1.0) - 0.1 * sm - 1.5 * over / th0)
+        d0 * (1.0 - 0.3 * (th0 - 1.0) - 0.1 * sm * (1.0 - ram) - 1.5 * over / th0)
     } else {
         d0 * (1.0 - 0.16 * sm - 24.0 * over / ((9.0 + m) * th0))
     };
@@ -287,8 +291,8 @@ impl Jet {
         // rating a warm day costs no thrust (the θ0 term takes it off past it).
         let pr = amb.p / P0;
         let sigma = if pr > 0.2234 { pr.powf(1.0 - 0.190263) } else { pr / 0.7519 };
-        let dry = d.thrust * lapse_family(d.bpr, false, th0, d0, m, d.theta_break, sigma) * inlet;
-        let wet = if d.wet > 0.0 { d.wet * lapse_family(d.bpr, true, th0, d0, m, d.theta_break + d.ab_theta, sigma) * inlet } else { dry };
+        let dry = d.thrust * lapse_family(d.bpr, false, th0, d0, m, d.theta_break, sigma, 0.0) * inlet;
+        let wet = if d.wet > 0.0 { d.wet * lapse_family(d.bpr, true, th0, d0, m, d.theta_break + d.ab_theta, sigma, d.ram) * inlet } else { dry };
         (dry * fade, wet.max(dry * fade))
     }
 
@@ -349,6 +353,7 @@ mod tests {
             theta_break: 1.05,
             p_max: 0.0,
             ab_theta: 0.0,
+            ram: 0.0,
             tsfc: 0.36 * LB_LBF_H,
             tsfc_wet: 0.0,
             idle: [0.22, 0.6],
@@ -371,6 +376,7 @@ mod tests {
             theta_break: 1.08,
             p_max: 0.0,
             ab_theta: 0.0,
+            ram: 0.0,
             tsfc: 0.81 * LB_LBF_H,
             tsfc_wet: 1.74 * LB_LBF_H,
             idle: [0.6, 0.7],

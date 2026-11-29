@@ -217,6 +217,12 @@ impl Mesh {
     }
 
     /// Box with rounded edges, `h` half extents, `r` edge radius.
+    /// `rbox`, with the corners of a rounding under 1.6 mm left square (a
+    /// plain box: 24 vertices instead of 384). Too small to see from a
+    /// pilot's seat; for cockpits with thousands of small keys and caps.
+    pub fn rbox_lod(&mut self, m: &Mat, c: Vec3, h: Vec3, r: f32, rot: Quat) {
+        self.rbox(m, c, h, if r < 0.0016 { 0.0 } else { r }, rot);
+    }
     pub fn rbox(&mut self, m: &Mat, c: Vec3, h: Vec3, r: f32, rot: Quat) {
         let start = self.v.len();
         let r = r.min(h.min_element() * 0.999).max(0.0);
@@ -625,6 +631,8 @@ pub enum Input {
     Canopy,
     /// the speed brake handle, 0 stowed .. 1 (`Plane::speedbrake`; the spoilers follow it in flight)
     Speedbrake,
+    /// an EFIS range selector's detent (`Plane::nd_range`: 0 ZOOM, 1 10 NM .. 7 640 NM)
+    NdRange,
 }
 
 /// How an input is shaped before it moves a piece.

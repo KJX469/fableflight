@@ -37,7 +37,8 @@ const P_PIT = 18u; const P_MESH = 19u; const P_WEBBING = 20u; const P_NONSLIP = 
 
 // The paint of the aircraft being flown (aircraft::Paint, e.g. the Hornet's
 // assets/fa18_paint.jpg): it seen from above, from below and from the left,
-// layers 0 to 2, and for some from the right, layer 3. PT.box: the rectangle
+// layers 0 to 2, and for some from the right, layer 3 (the A350's also its
+// body's own from the left and the right, 4 and 5: `a350_body_x`). PT.box: the rectangle
 // each picture covers, across (and up the side views) and fore and aft; how
 // far the pictures' edges are from the datum, ahead and below. PT.view.x: how
 // many pictures (0: it has no paint); .y: how much relief its lines stand
@@ -206,6 +207,8 @@ fn window(p: vec3f) -> f32 {
   if (kind() == 6u) { return -1.0; }
   // (So are the G650's windshield, side windows and cabin windows: its skin has the openings cut in it.)
   if (kind() == 9u) { return -1.0; }
+  // (And the A350's: its six flight deck windows and its cabin windows.)
+  if (kind() == 12u) { return -1.0; }
   let zy = vec2f(p.z, p.y);
   var d = sd_poly(zy, array<vec2f, 5>(vec2f(-1.72, 0.31), vec2f(-1.52, 0.07), vec2f(-1.03, 0.64), vec2f(-1.0, 0.80), vec2f(-1.75, 0.80)), 5) + 0.01;
   if (abs(p.x) > 0.3 && p.y < 0.6) {
@@ -226,6 +229,7 @@ fn well(p: vec3f) -> f32 {
   if (kind() == 8u) { return 1.0; }
   // (The G650's wells are cut into its exported skin.)
   if (kind() == 9u) { return 1.0; }
+  if (kind() == 12u) { return 1.0; }
   var d = 1.0;
   if (p.y < -0.40) {
     d = min(d, sd_poly(vec2f(p.z, p.x), quad(vec2f(-3.0, -0.135), vec2f(-1.915, -0.135), vec2f(-1.915, 0.135), vec2f(-3.0, 0.135)), 4) + 0.005);
@@ -290,7 +294,7 @@ fn baggage_door(L: vec3f) -> f32 {
 // Keep dynamically indexed font data in a uniform. Inlining the tables at
 // every label can exhaust the Asahi shader compiler's register allocator.
 struct StrokeFont {
-  segments: array<vec4f, 237>,
+  segments: array<vec4f, 246>,
   starts: array<vec4u, 14>,
   strings: array<vec4u, STRING_COUNT>,
 };
@@ -1640,6 +1644,15 @@ fn vis(ndv: f32, ndl: f32, a: f32) -> f32 {
 // The other painted types' work the same way, each with its own rectangle
 // (PT, from its aircraft::Paint); those with a picture of each side have
 // their lettering the right way round on both.
+// The A350's two more side pictures (assets/blender/a350_paint.py: side_body,
+// right_body) see only its body and what is close to it, the wing's and the
+// tailplane's roots and their fillets: seen whole from a side, the outer wing,
+// the nacelles and the outer tailplane stand in front of them, and those
+// surfaces face sideways too. How far out from the centreline they see, at
+// station L.z (a350.py `body_x`: 3.8 m along the cabin, in to 2.3 m from 48
+// to 58 m aft of the radome's tip, which is 30.93 m ahead of the datum).
+fn a350_body_x(z: f32) -> f32 { return mix(3.8, 2.3, clamp((z + 30.93 - 48.0) / 10.0, 0.0, 1.0)); }
+
 fn hornet_paint(L: vec3f, Nl: vec3f, dLx: vec3f, dLy: vec3f) -> vec4f {
   // across (and up the side views), fore and aft; then how far the pictures' edges are from the datum: to the side, ahead, below
   let box = PT.box.xy;
@@ -1654,7 +1667,9 @@ fn hornet_paint(L: vec3f, Nl: vec3f, dLx: vec3f, dLy: vec3f) -> vec4f {
   var c = vec3f(0.0);
   if (w.x > 0.004) { c += w.x * textureSampleGrad(t_paint, s_aniso, vec2f((L.x + off.x) / box.x, v), 0, vec2f(dLx.x / box.x, dv.x), vec2f(dLy.x / box.x, dv.y)).rgb; }
   if (w.y > 0.004) { c += w.y * textureSampleGrad(t_paint, s_aniso, vec2f((off.x - L.x) / box.x, v), 1, vec2f(-dLx.x / box.x, dv.x), vec2f(-dLy.x / box.x, dv.y)).rgb; }
-  if (w.z > 0.004) { c += w.z * textureSampleGrad(t_paint, s_aniso, vec2f((L.y + off.z) / box.x, v), 2 + select(0, 1, PT.view.x > 3.5 && n.x > 0.0), vec2f(dLx.y / box.x, dv.x), vec2f(dLy.y / box.x, dv.y)).rgb; }
+  // (With six pictures, the A350's, its body's own side pictures near the centreline.)
+  let near_body = PT.view.x > 5.5 && abs(L.x) < a350_body_x(L.z);
+  if (w.z > 0.004) { c += w.z * textureSampleGrad(t_paint, s_aniso, vec2f((L.y + off.z) / box.x, v), 2 + select(0, 1, PT.view.x > 3.5 && n.x > 0.0) + select(0, 2, near_body), vec2f(dLx.y / box.x, dv.x), vec2f(dLy.y / box.x, dv.y)).rgb; }
   return vec4f(c, 1.0);
 }
 
@@ -1698,6 +1713,9 @@ const CONCORDE_CABIN = array<f32, 5>(1.3, -0.75, 1.5, -25.3, -20.85);
 // The G650's flight deck (g650/mod.rs: the nose section's skin, FLOOR_Y, DECK_Z), likewise.
 const G650_TUB = vec4f(1.20, -0.36, -12.75, -9.95);
 const G650_CABIN = array<f32, 5>(1.15, -0.36, 1.55, -12.75, -9.95);
+// The A350's flight deck (a350/mod.rs: the nose section from the radome's joint to DECK_Z, above FLOOR_Y), likewise.
+const A350_TUB = vec4f(2.3, -0.02, -29.53, -25.93);
+const A350_CABIN = array<f32, 5>(2.25, -0.02, 2.9, -29.53, -25.93);
 // The nozzle a point belongs to: `nozzle()`, or of two engines a side the nearer one.
 fn nozzle_at(L: vec3f) -> vec3f {
   if (kind() == 6u) { return vec3f(select(CONCORDE_NOZZLE.x, CONCORDE_NOZZLE.y, abs(L.x) > 0.5 * (CONCORDE_NOZZLE.x + CONCORDE_NOZZLE.y)), CONCORDE_NOZZLE.zw); }
@@ -1917,7 +1935,11 @@ fn surface(in: VOut) -> Shaded {
   // round them, are taken to lie a little below it.
   var paint = vec4f(0.0);
   if (PT.view.x > 0.5 && pt == P_HORNET) {
-    paint = hornet_paint(in.L, in.Nl, dLx, dLy);
+    if (kind() == 12u && PT.view.x == 1.0) {
+      paint = textureSampleGrad(t_paint, s_aniso, in.uv, 0, duvx, duvy);
+    } else {
+      paint = hornet_paint(in.L, in.Nl, dLx, dLy);
+    }
     rel.x += luma(paint.rgb) * 0.004 * PT.view.y * paint.a * (1.0 - smoothstep(0.003, 0.012, px));
   }
   let hx = dpdx(rel.x);
@@ -1986,12 +2008,14 @@ fn surface(in: VOut) -> Shaded {
         albedo = paint.rgb * 0.85;
         // (The G650 in an airline's scheme: painted over its plain skin.)
         if (kind() == 9u && livery_style() > 0u) { albedo = livery_g650(L, albedo, px * 1.2); }
+        // (The A350's black mask round its flight deck's windows.)
+        if (kind() == 12u) { albedo = mix(albedo, vec3f(0.016, 0.017, 0.019), mask350(L, max(px, 0.002))); }
         // (Only the Hornet's: on a camouflage the tans and greens are not stains.)
         rough = 0.48 + 0.14 * ns.g - select(0.0, 0.12, kind() == 2u) * smoothstep(0.02, 0.10, paint.r - paint.b);
         // (A dark paint's panels: the lighter, baked ones flatter, the darker, fresher ones with more of a sheen.)
         rough += PT.view.z * (sat(luma(paint.rgb) * 25.0) - 0.5);
         // (Concorde's is an airliner's gloss white, kept clean.)
-        if (kind() == 6u) { rough = 0.16 + 0.08 * ns.g; }
+        if (kind() == 6u || kind() == 12u) { rough = 0.16 + 0.08 * ns.g; }
         // (The G650's: a business jet's deep gloss, polished.)
         if (kind() == 9u) { rough = 0.12 + 0.06 * ns.g; }
       }
@@ -2134,7 +2158,9 @@ fn surface(in: VOut) -> Shaded {
         // Printed legends, button faces, scales (deck747.wgsl): white paint
         // lit from behind at night; annunciators that are on glow by day too.
         let code = u32(floor(in.mat.w));
-        let lg = legend(code % 16u, code / 16u, in.uv, max(in.wear, 0.05), max(duv, 0.002), fract(in.mat.w) * 100.0);
+        var lg = legend(code % 16u, code / 16u, in.uv, max(in.wear, 0.05), max(duv, 0.002), fract(in.mat.w) * 100.0);
+        // (The A350's Airbus pushbutton legends take styles 11-15 for their own: deck350.wgsl `legend350`.)
+        if (kind() == 12u && code % 16u >= 11u) { lg = legend350(code % 16u, code / 16u, in.uv, max(in.wear, 0.05), max(duv, 0.002)); }
         albedo = mix(albedo, lg.col, lg.a);
         rough = mix(rough, 0.35, lg.a);
         emit = (lg.glow * mix(0.0, 0.004, night) + lg.lit * mix(0.05, 0.012, night)) * G.sun_dir.w;
@@ -2361,7 +2387,13 @@ fn surface(in: VOut) -> Shaded {
       let did = u32(in.mat.w + 0.5);
       // (a shader specialised to one kind keeps only its own cockpit's screens: the
       // range is picked per pixel, so without the kind test every deck stays reachable.)
-      if (did >= 60u && (KIND == 99u || KIND == 9u)) {
+      if (did >= 100u && (KIND == 99u || KIND == 12u)) {
+        // The A350's six display units, standby, FCU, EFIS and RMP windows (deck350.wgsl).
+        emit = display350(did, in.uv, duv) * G.sun_dir.w * mix(0.07, 0.01, night);
+        albedo = vec3f(0.010, 0.011, 0.013);
+        rough = 0.1;
+        ssr = 0.3;
+      } else if (did >= 60u && did < 100u && (KIND == 99u || KIND == 9u)) {
         // The G650's PlaneView displays, SMCs, MCDUs and readouts (deck650.wgsl).
         emit = display650(did, in.uv, duv) * G.sun_dir.w * mix(0.07, 0.01, night);
         albedo = vec3f(0.010, 0.011, 0.013);
@@ -2478,6 +2510,7 @@ fn surface(in: VOut) -> Shaded {
   if (kind() == 9u) { inside = step(abs(L.x), G650_TUB.x) * step(G650_TUB.z, L.z) * step(L.z, G650_TUB.w) * step(G650_TUB.y, L.y) * select(0.0, 1.0, pt != P_HORNET); }
   if (kind() == 8u) { inside = step(abs(L.x), 0.59) * step(-0.69, L.z) * step(L.z, 1.12) * step(L.y, 0.62) * select(0.0, 1.0, id != M_LIVERY && pt != P_FUSE && pt != P_COWL); }
   if (kind() == 10u) { inside = step(abs(L.x), 0.58) * step(-1.11, L.z) * step(L.z, 2.69) * step(-0.5, L.y) * step(L.y, 0.78) * select(0.0, 1.0, id != M_LIVERY && pt != P_FUSE && pt != P_COWL && pt != P_WING); }
+  if (kind() == 12u) { inside = step(abs(L.x), A350_TUB.x) * step(A350_TUB.z, L.z) * step(L.z, A350_TUB.w) * step(A350_TUB.y, L.y) * select(0.0, 1.0, pt != P_HORNET); }
   if (kind() == 7u) { inside = step(abs(L.x), SR71_TUB.x) * step(SR71_TUB.z, L.z) * step(L.z, SR71_TUB.w) * step(SR71_TUB.y, L.y) * select(0.0, 1.0, pt != P_HORNET); }
   // (a downloaded aircraft has no cabin of ours where its own model is)
   if (id == M_TEX) { inside = 0.0; }
@@ -2826,6 +2859,7 @@ fn tex_glass(in: VOut) -> vec4f {
   if (kind() == 9u) { in_cabin = from_inside && abs(eye_l.x) < G650_CABIN[0] && eye_l.y > G650_CABIN[1] && eye_l.y < G650_CABIN[2] && eye_l.z > G650_CABIN[3] && eye_l.z < G650_CABIN[4]; }
   if (kind() == 8u) { in_cabin = from_inside && abs(eye_l.x) < 0.59 && eye_l.y > -0.52 && eye_l.y < 0.62 && eye_l.z > -0.69 && eye_l.z < 1.12; }
   if (kind() == 10u) { in_cabin = from_inside && abs(eye_l.x) < 0.58 && eye_l.y > -0.46 && eye_l.y < 0.78 && eye_l.z > -1.1 && eye_l.z < 2.7; }
+  if (kind() == 12u) { in_cabin = from_inside && abs(eye_l.x) < A350_CABIN[0] && eye_l.y > A350_CABIN[1] && eye_l.y < A350_CABIN[2] && eye_l.z > A350_CABIN[3] && eye_l.z < A350_CABIN[4]; }
   if (kind() == 7u) { in_cabin = from_inside && abs(eye_l.x) < SR71_CABIN[0] && eye_l.y > SR71_CABIN[1] && eye_l.y < SR71_CABIN[2] && eye_l.z > SR71_CABIN[3] && eye_l.z < SR71_CABIN[4]; }
   let wind = abs(in.Nl.x) < 0.5;
   let tb = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), wind);
@@ -2844,6 +2878,15 @@ fn tex_glass(in: VOut) -> vec4f {
   let H = normalize(Ls - V);
   let ndl = max(dot(N, Ls), 0.0);
   let glint = l.sun * ggx(max(dot(N, H), 0.0), 0.02) * vis(max(ndv, 1e-3), ndl, 0.02) * ndl * sh * (0.04 + 0.96 * pow(1.0 - max(dot(-V, H), 0.0), 5.0));
+  // Exterior laminated flight-deck glazing. Fine acrylic scratches and
+  // individual dirt samples alias across these panes in the orbit camera.
+  if (kind() == 12u && in.L.z < -25.93 && !in_cabin) {
+    // Opposite panes share this transparent draw and have no depth writes.
+    // From outside, shade the near sheet once at each covered pixel.
+    if (from_inside) { discard; }
+    let transmission = 0.14 * (1.0 - F);
+    return vec4f((env * F + glint) * cov, (1.0 - transmission) * cov);
+  }
   // Dust, smudges, grime along the edges and bugs low on the windshield; they
   // light up when you look toward the sun.
   let L = in.L;
@@ -2875,7 +2918,7 @@ fn tex_glass(in: VOut) -> vec4f {
       haze += spots * 0.05;
     }
   }
-  let bugs = smoothstep(0.86, 0.9, nz(L * 12.0).a) * step(L.z, -1.25) * smoothstep(0.55, 0.2, L.y) * select(1.0, 0.0, kind() == 1u || kind() == 6u || kind() == 9u) * (1.0 - smoothstep(0.002, 0.008, px));
+  let bugs = smoothstep(0.86, 0.9, nz(L * 12.0).a) * step(L.z, -1.25) * smoothstep(0.55, 0.2, L.y) * select(1.0, 0.0, kind() == 1u || kind() == 6u || kind() == 9u || kind() == 12u) * (1.0 - smoothstep(0.002, 0.008, px));
   let toward = pow(max(dot(V, Ls), 0.0), 6.0);
   let lit = l.sun * sh * (0.15 + 2.5 * toward) + l.amb * 0.6;
   var rgb = env * F + glint + haze * lit * 0.35 + vec3f(0.05, 0.04, 0.02) * bugs * (l.amb + l.sun * sh * 0.2);
@@ -2969,11 +3012,11 @@ fn tex_glass(in: VOut) -> vec4f {
     // (The Raptor's coated one: amber.)
     if (kind() == 4u) { tint = vec3f(0.96, 0.91, 0.78); }
     // (Concorde's is laminated and heated like the 747's.)
-    if (kind() == 6u || kind() == 9u || kind() == 11u) { tint = vec3f(0.93, 0.965, 0.955); }
+    if (kind() == 6u || kind() == 9u || kind() == 11u || kind() == 12u) { tint = vec3f(0.93, 0.965, 0.955); }
     let edge = 1.0 - smoothstep(0.0, 0.08, -d);
     let curve = select(0.0, smoothstep(0.12, 0.45, abs(in.Nl.x)), wind);
     // (The 747's laminated glass is far flatter than formed acrylic: a faint waviness only.)
-    let bend = select(glass_bend(g2, edge, curve), glass_bend(g2 * 0.6, 0.0, 0.0) * 0.18, kind() == 1u || kind() == 6u || kind() == 9u || kind() == 11u);
+    let bend = select(glass_bend(g2, edge, curve), glass_bend(g2 * 0.6, 0.0, 0.0) * 0.18, kind() == 1u || kind() == 6u || kind() == 9u || kind() == 11u || kind() == 12u);
     let dw = (O.model * vec4f(tb * bend.x + bb * bend.y, 0.0)).xyz;
     var seen = textureLoad(t_scene, vec2i(in.clip.xy), 0).rgb;
     let cp = G.view_proj * vec4f(V + dw, 0.0);
@@ -3081,6 +3124,11 @@ fn tex_glass(in: VOut) -> vec4f {
     }
     return vec4f((rgb + seen * trans * tint) * cov, cov);
   }
+  // (Seen from outside by day an airliner's flight deck is dark beside the
+  // sky; here it is lit as brightly as the skin round it, so through the
+  // A350's thick, tinted, heated windshield it showed up grey and busy: let
+  // less of it through, and the glass reads dark, mirroring the sky.)
+  if (kind() == 12u) { trans *= 0.35; }
   let alpha = 1.0 - trans;
   return vec4f(rgb * cov, alpha * cov);
 }
@@ -4022,6 +4070,25 @@ const B_RED = vec3f(0.42, 0.025, 0.02);
 // lines, rivets and door outlines darken the colour as they did the white.
 // Its frame (g650.py): station d aft of the radome's tip, height h above the
 // ground; the cabin's axis about 2.77 m up, 1.3 m round.
+// ---------------------------------------------------------------- the A350's mask
+// The black paint round its flight deck's six windows that almost every A350
+// wears, drawn here rather than in its paint pictures (a350_paint.py: at
+// their 31 mm a pixel its edge was a staircase). The windows as a350.py's
+// and a350/mod.rs's WINDSHIELD and SIDE_WINDOWS (drawing stations d aft of
+// the nose and heights h, the body frame's origin at d 30.93, h 5.00): the
+// surround follows one continuous upper and lower edge on the curved nose.
+// The lower edge sweeps up to meet the upper edge behind the last pane.
+fn mask350(L: vec3f, aa: f32) -> f32 {
+  let d = L.z + 30.93;
+  let h = L.y + 5.00;
+  if (d < 1.3 || d > 4.6 || h < 5.6 || h > 7.2) { return 0.0; }
+  let upper = 6.78 + 0.27 * smoothstep(2.85, 4.12, d);
+  let lower = 5.73 + 0.30 * smoothstep(1.75, 3.85, d)
+                  + 1.10 * smoothstep(3.83, 4.36, d);
+  let edge = max(h - upper, lower - h);
+  return 1.0 - smoothstep(-aa, aa, edge);
+}
+
 fn livery_g650(L: vec3f, base: vec3f, aa: f32) -> vec3f {
   let d = L.z + 14.35;
   let h = L.y + 2.55;

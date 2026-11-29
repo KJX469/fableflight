@@ -10,6 +10,7 @@
 // Aircraft geometry tables contain physical dimensions in metres (e.g. 1.57 m,
 // 3.14 m, -6.28 m) that trip clippy::approx_constant.
 #![allow(clippy::approx_constant)]
+pub mod a350;
 pub mod b747;
 pub mod bonanza;
 pub mod c130;
@@ -108,7 +109,7 @@ pub fn animated_hotspots(controls: &[(Hotspot, Option<usize>)], pose: &[glam::Ma
 }
 
 /// The types built into the game, in the order the menu lists them.
-pub static BUILTIN: [&Spec; 12] = [&c172::SPEC, &dr400::SPEC, &bonanza::SPEC, &b747::SPEC, &c130::SPEC, &fa18::SPEC, &f4::SPEC, &f22::SPEC, &starship::SPEC, &concorde::SPEC, &sr71::SPEC, &g650::SPEC];
+pub static BUILTIN: [&Spec; 13] = [&c172::SPEC, &dr400::SPEC, &bonanza::SPEC, &b747::SPEC, &c130::SPEC, &fa18::SPEC, &f4::SPEC, &f22::SPEC, &starship::SPEC, &concorde::SPEC, &sr71::SPEC, &g650::SPEC, &a350::SPEC];
 
 /// Types added while the game runs: JSBSim aircraft the player downloaded
 /// (see hangar.rs), each flying with a stand-in from `BUILTIN` as its body.
@@ -324,6 +325,11 @@ pub struct Fan {
     /// the turbine's, so an engine built to run in afterburner at Mach 2 makes
     /// up more of its thrust there with the burner as the core is held back.
     pub ab_theta: f64,
+    /// how much of a plain afterburning turbojet's loss with Mach (the
+    /// √M term of its lapse) its afterburner wins back from the ram (0: none,
+    /// 1: all). A turbo-ramjet whose inlet bleeds air round the core into the
+    /// afterburner (the J58) burns that air as a ramjet would.
+    pub ram: f64,
     /// static sea-level specific fuel consumption (lb/lbf/h), dry and with the afterburner
     pub tsfc: [f64; 2],
     /// station of the nozzle exits (body z), where the afterburners' light comes from
@@ -482,6 +488,58 @@ impl Lever {
     }
 }
 
+/// An Airbus-style fly-by-wire normal law, for the types that have one (see
+/// `Spec::law`; every other aircraft flies as it always has). In the air
+/// the side-stick asks for load factor and roll rate rather than moving the
+/// elevator and ailerons: let go, the flight control computers hold the
+/// flight path and the bank (trimming as they go), and they keep the aircraft
+/// inside its angle-of-attack, speed, pitch and bank limits whatever the
+/// stick asks for. On the ground it is the stick-to-elevator law every type
+/// has (`Handling`); it blends into the flight law in the seconds after
+/// lift-off and back out below 50 ft on the way down to land (the flare).
+#[derive(Clone, Debug)]
+pub struct Law {
+    /// the load full forward stick asks for (g), clean and with slats or
+    /// flaps out; and full back with them out (clean it is `Spec::fbw_g`)
+    pub g_min: [f64; 2],
+    pub g_flaps: f64,
+    /// angle-of-attack protection: the speeds, as multiples of the 1 g
+    /// stall's in the configuration, at α-prot (past it the stick asks for
+    /// angle of attack, and let go holds α-prot) and at α-max (full back stick)
+    pub v_prot: f64,
+    pub v_max: f64,
+    /// high-speed protection: how far past VMO or MMO (m/s indicated, the
+    /// Mach limit counted as `Plane::overspeed` counts it) it takes over,
+    /// and how far past them the stick has no nose-down authority left; the
+    /// nose-up load it asks for per m/s past them (g)
+    pub hsp: [f64; 2],
+    pub hsp_g: f64,
+    /// the pitch attitude limits, nose up and nose down (rad)
+    pub pitch_max: [f64; 2],
+    /// roll: the rate full stick asks for (rad/s), the bank held with the
+    /// stick let go (past it, it rolls back to it), and the most bank it
+    /// allows, normally and with a protection active (rad)
+    pub roll_rate: f64,
+    pub bank_hold: f64,
+    pub bank_max: [f64; 2],
+    /// an automatic take-off flap setting on one lever notch (CONF 1+F), if any
+    pub auto_flap: Option<AutoFlap>,
+}
+
+/// An Airbus's CONF 1+F: the flap lever's notch `notch` is slats only
+/// (CONF 1; `Spec::flaps` has no flap for it), but selected on the ground,
+/// or coming back to it from the next notch slower than `retract`, it puts
+/// the flaps out as well, to `flaps` (a fraction of full travel), good for
+/// no more than `vfe` (m/s indicated); it takes them in again by itself
+/// once faster than `retract` (m/s indicated).
+#[derive(Clone, Debug)]
+pub struct AutoFlap {
+    pub notch: u8,
+    pub flaps: f64,
+    pub retract: f64,
+    pub vfe: f64,
+}
+
 /// A braking parachute, streamed on landing with the speedbrake key and let
 /// go with it again: it is used once.
 #[derive(Clone)]
@@ -548,6 +606,7 @@ pub fn liveries(spec: &Spec) -> &'static [Livery] {
     else if std::ptr::eq(spec, &bonanza::SPEC) { bonanza::LIVERIES }
     else if std::ptr::eq(spec, &b747::SPEC) { b747::LIVERIES }
     else if std::ptr::eq(spec, &g650::SPEC) { g650::LIVERIES }
+    else if std::ptr::eq(spec, &a350::SPEC) { a350::LIVERIES }
     else if std::ptr::eq(spec, &c130::SPEC) { c130::paint::LIVERIES }
     else { &[] }
 }
@@ -585,8 +644,9 @@ pub fn livery_uniform(spec: &Spec, l: Option<&Livery>) -> [u32; 20] {
 
 /// A painted skin: pictures of the aircraft seen from straight above, from
 /// below and from its left side (and from its right, if `views` is 4;
-/// otherwise the left one serves both sides, mirrored), side by side in one
-/// JPEG, each nose up. plane.wgsl projects them back onto the skin
+/// otherwise the left one serves both sides, mirrored; 6 adds the A350's
+/// body seen alone from its left and right, `a350_body_x` in plane.wgsl),
+/// side by side in one JPEG, each nose up. plane.wgsl projects them back onto the skin
 /// (`hornet_paint`). `span` x `length` (m) is the rectangle each picture
 /// covers, GUIDE_SPAN and GUIDE_LEN in the type's Blender script; `centre`
 /// the station ahead of the datum and the height above it at the middle of
@@ -799,6 +859,11 @@ impl Spec {
     /// them modelled; other types get an empty list.)
     pub fn missiles(&self) -> &'static [MissileStation] {
         if self.keys.contains(&"fa18") { &fa18::MISSILES } else { &[] }
+    }
+    /// Its fly-by-wire normal law, if it is an Airbus (only the A350 has one
+    /// modelled; every other type flies its `Handling` alone).
+    pub fn law(&self) -> Option<&'static Law> {
+        if self.keys.first() == Some(&"a350") { Some(&a350::LAW) } else { None }
     }
 
     /// A turboprop (an `Engine::Fan` turning a propeller): each engine's
